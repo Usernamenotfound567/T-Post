@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -63,7 +64,9 @@ class AppSettingsBlossomTest {
         for (server in settings.blossomServers.value.toList()) {
             settings.removeBlossomServer(server)
         }
-        assertTrue(settings.blossomServers.value.isEmpty())
+        // The in-memory pool is republished from storage a moment after each
+        // edit, so wait for it to settle instead of reading it mid-update.
+        withTimeout(5_000L) { settings.blossomServers.first { it.isEmpty() } }
 
         // The empty pool is a deliberate choice: it is not refilled on restart.
         assertTrue(newSettings().blossomServers.value.isEmpty())
@@ -79,9 +82,11 @@ class AppSettingsBlossomTest {
 
         settings.restoreDefaultBlossomServers()
 
-        val pool = settings.blossomServers.value
-        assertTrue(pool.containsAll(AppSettings.BLOSSOM_DEFAULTS))
-        assertTrue(pool.contains("https://mine.example"))
+        val pool = withTimeout(5_000L) {
+            settings.blossomServers.first { pool ->
+                pool.containsAll(AppSettings.BLOSSOM_DEFAULTS) && pool.contains("https://mine.example")
+            }
+        }
         assertEquals(pool, newSettings().blossomServers.value)
     }
 
@@ -94,7 +99,40 @@ class AppSettingsBlossomTest {
 
         assertNull(settings.blossomDefaultServer.value)
         assertNull(newSettings().blossomDefaultServer.value)
-        assertEquals(setOf("https://two.example"), settings.blossomServers.value)
+        assertEquals(
+            setOf("https://two.example"),
+            withTimeout(5_000L) { settings.blossomServers.first { it.size == 1 } },
+        )
+    }
+
+    @Test
+    fun `removing servers in quick succession never re-adds an earlier one`() = runBlocking {
+        // Regression: the pool used to be edited from a stale in-memory copy,
+        // so on a multi-core machine a second removal could start from a value
+        // one edit behind and put the first server back.
+        val storedServers = stringSetPreferencesKey("blossom_servers")
+        repeat(20) {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val file = File.createTempFile("blossom-race", ".preferences_pb").also { it.delete() }
+            val store = PreferenceDataStoreFactory.create(scope = scope) { file }
+            try {
+                store.edit { prefs ->
+                    prefs[storedServers] = AppSettings.BLOSSOM_DEFAULTS
+                    prefs[intPreferencesKey("blossom_pool_seeded")] = AppSettings.BLOSSOM_POOL_VERSION
+                }
+                val settings = AppSettings(store, scope)
+                settings.initialized.first { ready -> ready }
+
+                for (server in settings.blossomServers.value.toList()) {
+                    settings.removeBlossomServer(server)
+                }
+
+                assertTrue("round ${it + 1}", store.data.first()[storedServers].orEmpty().isEmpty())
+            } finally {
+                scope.cancel()
+                file.delete()
+            }
+        }
     }
 
     @Test

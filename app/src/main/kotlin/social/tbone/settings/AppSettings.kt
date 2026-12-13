@@ -828,24 +828,41 @@ class AppSettings @Inject constructor(
         dataStore.edit { it[BLOSSOM_SERVERS] = servers }
     }
 
+    /**
+     * Accepts what people actually type: "blossom.example.com" gets an
+     * https:// scheme, trailing slashes are dropped, junk is ignored.
+     *
+     * The new set is computed from the *stored* set inside the DataStore
+     * update. Working from the in-memory copy instead let several edits in
+     * quick succession undo each other: the collector below republishes each
+     * stored value to the in-memory copy a moment after it is committed, so a
+     * second edit could start from a value one edit behind.
+     */
     suspend fun addBlossomServer(url: String) {
-        // Accepts what people actually type: "blossom.example.com" gets an
-        // https:// scheme, trailing slashes are dropped, junk is ignored.
         val normalized = BlossomServerUrl.normalize(url) ?: return
-        val next = (_blossomServers.value + normalized)
-        _blossomServers.value = next
-        dataStore.edit { it[BLOSSOM_SERVERS] = next }
-    }
-
-    suspend fun removeBlossomServer(url: String) {
-        val next = _blossomServers.value - url
-        _blossomServers.value = next
-        dataStore.edit { it[BLOSSOM_SERVERS] = next }
-        if (_blossomDefaultServer.value == url) {
-            _blossomDefaultServer.value = null
-            dataStore.edit { it.remove(BLOSSOM_DEFAULT_SERVER) }
+        _blossomServers.value = _blossomServers.value + normalized
+        dataStore.edit { prefs ->
+            prefs[BLOSSOM_SERVERS] = prefs.storedBlossomServers() + normalized
         }
     }
+
+    /** Removes [url] from the pool; see [addBlossomServer] for why this edits the stored set. */
+    suspend fun removeBlossomServer(url: String) {
+        _blossomServers.value = _blossomServers.value - url
+        var wasDefault = false
+        dataStore.edit { prefs ->
+            prefs[BLOSSOM_SERVERS] = prefs.storedBlossomServers() - url
+            if (prefs[BLOSSOM_DEFAULT_SERVER]?.let(BlossomServerUrl::normalize) == url) {
+                prefs.remove(BLOSSOM_DEFAULT_SERVER)
+                wasDefault = true
+            }
+        }
+        if (wasDefault) _blossomDefaultServer.value = null
+    }
+
+    /** The servers currently persisted, normalised the same way the collector reads them. */
+    private fun Preferences.storedBlossomServers(): Set<String> =
+        this[BLOSSOM_SERVERS]?.mapNotNull { BlossomServerUrl.normalize(it) }?.toSet().orEmpty()
 
     suspend fun setBlossomDefaultServer(url: String?) {
         _blossomDefaultServer.value = url
@@ -875,9 +892,10 @@ class AppSettings @Inject constructor(
      * already configured are added, so a custom server is never disturbed.
      */
     suspend fun restoreDefaultBlossomServers() {
-        val next = _blossomServers.value + BLOSSOM_DEFAULTS
-        _blossomServers.value = next
-        dataStore.edit { it[BLOSSOM_SERVERS] = next }
+        _blossomServers.value = _blossomServers.value + BLOSSOM_DEFAULTS
+        dataStore.edit { prefs ->
+            prefs[BLOSSOM_SERVERS] = prefs.storedBlossomServers() + BLOSSOM_DEFAULTS
+        }
     }
 
     // ── MEDIA gallery view state ─────────────────────────────────────────────

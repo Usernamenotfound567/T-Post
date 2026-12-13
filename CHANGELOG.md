@@ -32,6 +32,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Any Blossom server can be removed, including the built-in defaults. Removing
   the last one used to refill the pool with all eighteen defaults on the next
   start; an empty pool now stays empty and an upload says why it cannot run.
+- Removing several Blossom servers in quick succession could put an earlier one
+  back: each edit started from a stale in-memory copy of the pool. Edits are now
+  computed from the stored set.
 - Gallery thumbnails no longer spin forever on videos. Thumbnail generation ran
   on the main thread, where Android forbids network access, so every thumbnail
   failed before it started (images hid that behind the full-size fallback) and
