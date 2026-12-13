@@ -31,6 +31,8 @@ from upstream T-Bone.
 |---|---|
 | **Media upload + gallery** — what the composer became: `BlossomLibrary` (prepare → upload → record → copy link), the MEDIA tab's file-manager gallery, the `+` upload panel and the per-file copy/delete menu | `media/BlossomLibrary.kt`, `media/{FileKinds,MediaSort,MediaFormat,UploadKind}.kt`, `ui/media/gallery/*`, `db/BlossomBlob*.kt`, `docs/MEDIA.md` |
 | **Blossom server mechanism** — pooled uploader, BUD-01 auth, per-server enable/default, custom servers, compression toggles, published-list (kind 10063) sync, settings screen | `media/blossom/`, `ui/settings/BlossomSettingsScreen.kt`, `lists/{PublishedRelayLists,RelayListFetcher}.kt`, `docs/BLOSSOM.md` |
+| **Beaver Mode** — auto uploads follow the account's published Blossom server list (kind 10063), re-read from the relays per upload; local list as fallback | `BlossomServerPool.resolveUploadCandidates` (`shared-core`), `media/blossom/BlossomUploader.kt`, `ui/settings/BlossomSettingsScreen.kt` |
+| **Relay management** — add / remove / sync (NIP-65) / import / export the active account's relays; T-Post-only cut of upstream's screen without the Global-feed section | `ui/settings/{RelayManagementScreen,RelayManagementViewModel}.kt`, `lists/{RelayFileFormat,RelayListFetcher,PublishedRelayLists}.kt` |
 | **App lock** — PIN, scrambled keypad, auto-lock timeout that survives process death, lock gate drawn instead of the app | `security/AppLockManager.kt`, `security/BackgroundPinTimeout.kt`, `ui/lock/*` |
 | **Duress PIN** — wipes DB + DataStore + files + Keystore and restarts into onboarding | `security/DataWiper.kt`, `ui/lock/PinLockScreen.kt` |
 | **Screenshot blocker** — app-wide `FLAG_SECURE` | `MainActivity` + `settings.screenshotBlockEnabled` |

@@ -25,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -34,14 +35,17 @@ import social.tbone.ui.theme.BonyType
 
 /**
  * Blossom media upload settings:
- *  - enable/disable the default servers (nostr.download, blossom.data.haus,
- *    blossom.ditto.pub) and remove custom ones,
+ *  - **Beaver Mode** — auto uploads follow the account's published Blossom
+ *    server list (kind 10063) instead of the local pool,
+ *  - remove any server, including the built-in defaults, and add them back
+ *    with "restore defaults",
  *  - add your own Blossom server,
- *  - set any one server as the DEFAULT (used when none is chosen on the
- *    compose screen),
- *  - toggle compression of image/video uploads.
- * When no server is picked on the compose screen and no default is set, a
- * random server from the enabled pool is used.
+ *  - set any one server as the DEFAULT (tried first when none is chosen),
+ *  - toggle compression of image/video/audio uploads.
+ *
+ * When no server is picked at upload time and no default is set, a random
+ * server from the pool is used. With an empty pool the upload fails with a
+ * clear message rather than falling back to a server the user removed.
  */
 @Composable
 fun BlossomSettingsScreen(
@@ -50,10 +54,12 @@ fun BlossomSettingsScreen(
 ) {
     val servers by viewModel.blossomServers.collectAsStateWithLifecycle()
     val defaultServer by viewModel.blossomDefaultServer.collectAsStateWithLifecycle()
+    val beaverMode by viewModel.blossomBeaverMode.collectAsStateWithLifecycle()
     val compress by viewModel.blossomCompress.collectAsStateWithLifecycle()
     val audioCompress by viewModel.blossomAudioCompress.collectAsStateWithLifecycle()
     val syncState by viewModel.blossomSyncState.collectAsStateWithLifecycle()
     var customInput by remember { mutableStateOf("") }
+    val sortedServers = servers.sorted()
 
     Column(
         modifier = Modifier
@@ -84,12 +90,39 @@ fun BlossomSettingsScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             Text(
-                text = "media (images & video) is uploaded to these Blossom servers. Pick one on the compose screen, or leave it random.",
+                text = "media (images, video, audio & files) is uploaded to these Blossom servers. " +
+                    "Pick one when uploading, or leave it to AUTO.",
                 style = BonyType.metaDim.copy(color = BonyColors.TextMute),
             )
             Spacer(Modifier.height(12.dp))
+
+            // ── Beaver Mode ───────────────────────────────────────────────────
+            ToggleRow(
+                title = "beaver mode",
+                // Upstream T-Bone's wording, with "list below" for this layout.
+                description = "ignores the server list below and re-reads your published Blossom " +
+                    "list every time you upload a file. Servers stay in sync with whatever your " +
+                    "account publishes — including changes made in another client — at the cost " +
+                    "of one extra relay lookup per upload. If the published list can't be read, " +
+                    "the list below is used.",
+                checked = beaverMode,
+                onCheckedChange = { viewModel.setBlossomBeaverMode(it) },
+            )
+            Text(
+                text = if (beaverMode) {
+                    "on — a server picked while uploading still overrides this and is the only one tried."
+                } else {
+                    "off — the servers below are used. The published list is only merged in " +
+                        "when you sync it."
+                },
+                style = BonyType.caption.copy(color = BonyColors.TextMute),
+                modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
+            )
+
+            // ── Published-list sync ───────────────────────────────────────────
             Box(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .appBorder(1.dp, if (syncState.syncing) BonyColors.Rule else BonyColors.AccentDim)
                     .clickable(enabled = !syncState.syncing) { viewModel.syncBlossomServers() }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -110,8 +143,49 @@ fun BlossomSettingsScreen(
             }
             Spacer(Modifier.height(12.dp))
 
-            servers.sorted().forEach { server ->
+            // ── Server pool ───────────────────────────────────────────────────
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "servers (${sortedServers.size})",
+                    style = BonyType.caption.copy(color = BonyColors.TextMute),
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "RESTORE DEFAULTS",
+                    style = BonyType.tag.copy(color = BonyColors.Text),
+                    modifier = Modifier
+                        .appBorder(1.dp, BonyColors.Rule)
+                        .clickable { viewModel.restoreDefaultBlossomServers() }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+
+            if (sortedServers.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appBorder(1.dp, BonyColors.Danger)
+                        .background(BonyColors.Surface)
+                        .padding(10.dp),
+                ) {
+                    Text(
+                        text = "no Blossom servers",
+                        style = BonyType.meta.copy(color = BonyColors.Text),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Uploads will fail until you add a server back or turn on beaver mode " +
+                            "with a published list. 'Restore defaults' re-adds the built-in servers.",
+                        style = BonyType.caption.copy(color = BonyColors.TextMute),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            sortedServers.forEach { server ->
                 val isDefault = server == defaultServer
+                val isBuiltIn = server in AppSettings.BLOSSOM_DEFAULTS
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -125,7 +199,7 @@ fun BlossomSettingsScreen(
                             style = BonyType.meta.copy(color = BonyColors.Text),
                             modifier = Modifier.weight(1f),
                             maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = if (isDefault) "★ default" else "set default",
@@ -141,25 +215,19 @@ fun BlossomSettingsScreen(
                     Spacer(Modifier.height(6.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = if (server in AppSettings.BLOSSOM_DEFAULTS) "default server" else "custom server",
+                            text = if (isBuiltIn) "default server" else "custom server",
                             style = BonyType.caption.copy(color = BonyColors.TextMute),
                             modifier = Modifier.weight(1f),
                         )
-                        if (server !in AppSettings.BLOSSOM_DEFAULTS) {
-                            Text(
-                                text = "remove",
-                                style = BonyType.tag.copy(color = BonyColors.Danger),
-                                modifier = Modifier
-                                    .appBorder(1.dp, BonyColors.Danger)
-                                    .clickable { viewModel.removeBlossomServer(server) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                            )
-                        } else {
-                            Text(
-                                text = if (server in servers) "enabled" else "disabled",
-                                style = BonyType.caption.copy(color = BonyColors.TextMute),
-                            )
-                        }
+                        // Every server is removable, built-in or not.
+                        Text(
+                            text = "remove",
+                            style = BonyType.tag.copy(color = BonyColors.Danger),
+                            modifier = Modifier
+                                .appBorder(1.dp, BonyColors.Danger)
+                                .clickable { viewModel.removeBlossomServer(server) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -195,72 +263,80 @@ fun BlossomSettingsScreen(
 
             Spacer(Modifier.height(16.dp))
 
-            // ── Compression toggle ────────────────────────────────────────────
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("compress uploads", style = BonyType.meta.copy(color = BonyColors.Text))
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = "images are re-encoded (EXIF/metadata removed) and videos are transcoded smaller",
-                        style = BonyType.metaDim.copy(color = BonyColors.TextMute),
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp, 22.dp)
-                        .background(if (compress) BonyColors.AccentBg else BonyColors.Bg)
-                        .appBorder(1.dp, if (compress) BonyColors.Accent else BonyColors.RuleStrong)
-                        .clickable { viewModel.setBlossomCompress(!compress) }
-                        .padding(2.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(16.dp)
-                            .align(if (compress) Alignment.CenterEnd else Alignment.CenterStart)
-                            .background(if (compress) BonyColors.Accent else BonyColors.TextMute),
-                    )
-                }
-            }
+            // ── Compression toggles ───────────────────────────────────────────
+            ToggleRow(
+                title = "compress uploads",
+                description = "images are re-encoded (EXIF/metadata removed) and videos are transcoded smaller",
+                checked = compress,
+                onCheckedChange = { viewModel.setBlossomCompress(it) },
+            )
+            Spacer(Modifier.height(12.dp))
 
             // Audio compression is deliberately separate and opt-in. With it
             // off, the source file is uploaded unchanged (including MP3 files).
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("compress audio uploads", style = BonyType.meta.copy(color = BonyColors.Text))
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = "re-encodes audio to compact AAC/M4A · off keeps the original MP3 or other format",
-                        style = BonyType.metaDim.copy(color = BonyColors.TextMute),
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp, 22.dp)
-                        .background(if (audioCompress) BonyColors.AccentBg else BonyColors.Bg)
-                        .appBorder(1.dp, if (audioCompress) BonyColors.Accent else BonyColors.RuleStrong)
-                        .clickable { viewModel.setBlossomAudioCompress(!audioCompress) }
-                        .padding(2.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(16.dp)
-                            .align(if (audioCompress) Alignment.CenterEnd else Alignment.CenterStart)
-                            .background(if (audioCompress) BonyColors.Accent else BonyColors.TextMute),
-                    )
-                }
-            }
+            ToggleRow(
+                title = "compress audio uploads",
+                description = "re-encodes audio to compact AAC/M4A · off keeps the original MP3 or other format",
+                checked = audioCompress,
+                onCheckedChange = { viewModel.setBlossomAudioCompress(it) },
+            )
 
             Spacer(Modifier.height(16.dp))
 
             Text(
-                text = "when no server is chosen on the compose screen and no default is set, a random enabled server is picked for each upload.",
+                text = when {
+                    beaverMode -> "beaver mode: an upload without a picked server goes to your " +
+                        "published Blossom list, read from your relays each time; if that list " +
+                        "can't be read, the servers above are used."
+                    sortedServers.isEmpty() -> "no servers are configured — uploads fail until one is added."
+                    else -> "when no server is chosen while uploading and no default is set, a random " +
+                        "enabled server is picked for each upload."
+                },
                 style = BonyType.caption.copy(color = BonyColors.TextMute),
+            )
+        }
+    }
+}
+
+/** Title, description and the small on/off pill used across the Blossom screen. */
+@Composable
+private fun ToggleRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .appBorder(1.dp, if (checked) BonyColors.AccentDim else BonyColors.Rule)
+            .background(BonyColors.Surface)
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = BonyType.meta.copy(color = BonyColors.Text))
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = description,
+                style = BonyType.metaDim.copy(color = BonyColors.TextMute),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Box(
+            modifier = Modifier
+                .size(36.dp, 22.dp)
+                .background(if (checked) BonyColors.AccentBg else BonyColors.Bg)
+                .appBorder(1.dp, if (checked) BonyColors.Accent else BonyColors.RuleStrong)
+                .clickable { onCheckedChange(!checked) }
+                .padding(2.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
+                    .background(if (checked) BonyColors.Accent else BonyColors.TextMute),
             )
         }
     }

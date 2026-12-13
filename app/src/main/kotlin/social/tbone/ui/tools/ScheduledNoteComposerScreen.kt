@@ -103,6 +103,7 @@ fun ScheduledNoteComposerScreen(
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val activeAccount by viewModel.activeAccount.collectAsStateWithLifecycle()
     val blossomServers by viewModel.blossomServers.collectAsStateWithLifecycle()
+    val blossomBeaverMode by viewModel.blossomBeaverMode.collectAsStateWithLifecycle()
     val mediaBlobs by viewModel.mediaBlobs.collectAsStateWithLifecycle()
     val dmsState by viewModel.dmsState.collectAsStateWithLifecycle()
     val work by viewModel.work.collectAsStateWithLifecycle()
@@ -607,6 +608,13 @@ fun ScheduledNoteComposerScreen(
                             onClick = { selectedBlossomServer = server },
                         )
                     }
+                }
+                if (blossomBeaverMode) {
+                    Text(
+                        text = "beaver mode — auto uploads follow your published Blossom list " +
+                            "(kind 10063); pick a server to use only that one",
+                        style = BonyType.metaDim.copy(color = BonyColors.TextMute),
+                    )
                 }
             }
 

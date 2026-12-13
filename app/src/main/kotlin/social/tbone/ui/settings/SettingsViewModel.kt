@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import social.tbone.account.Account
@@ -54,6 +55,11 @@ class SettingsViewModel @Inject constructor(
 
     val activeAccount: StateFlow<Account?> = accountRepository.activeAccount
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** How many relays the active account publishes to (summary on the Settings row). */
+    val relayCount: StateFlow<Int> = accountRepository.activeAccount
+        .map { it?.effectiveRelays()?.size ?: 0 }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     val confirmExternalLinks: StateFlow<Boolean> = appSettings.confirmExternalLinks
 
@@ -217,6 +223,18 @@ class SettingsViewModel @Inject constructor(
     val blossomDefaultServer: StateFlow<String?> = appSettings.blossomDefaultServer
     val blossomCompress: StateFlow<Boolean> = appSettings.blossomCompress
     val blossomAudioCompress: StateFlow<Boolean> = appSettings.blossomAudioCompress
+
+    /** True while auto uploads follow the account's published Blossom server list. */
+    val blossomBeaverMode: StateFlow<Boolean> = appSettings.blossomBeaverMode
+
+    fun setBlossomBeaverMode(enabled: Boolean) {
+        viewModelScope.launch { appSettings.setBlossomBeaverMode(enabled) }
+    }
+
+    /** Re-adds the built-in servers without touching custom ones. */
+    fun restoreDefaultBlossomServers() {
+        viewModelScope.launch { appSettings.restoreDefaultBlossomServers() }
+    }
 
     private val _blossomSyncState = MutableStateFlow(PublishedListSyncState())
     val blossomSyncState: StateFlow<PublishedListSyncState> = _blossomSyncState.asStateFlow()

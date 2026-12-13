@@ -75,6 +75,14 @@ data class FacebookBridgeEntity(
     val lastError: String? = null,
     /** Cumulative count of posts published to Nostr by this bridge. */
     val syncedPostCount: Int = 0,
+    /**
+     * Which version of the "Bridged from <platform> by T-Post" profile line the
+     * mirrored account's published metadata was last written with. Rows behind
+     * `BridgeAttribution.CURRENT_VERSION` are re-published on the next start
+     * or sync — that is how bridges created by older versions are updated.
+     */
+    @ColumnInfo(defaultValue = "0")
+    val attributionVersion: Int = 0,
 )
 
 /**

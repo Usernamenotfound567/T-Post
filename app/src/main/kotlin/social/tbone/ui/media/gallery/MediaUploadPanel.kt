@@ -41,13 +41,17 @@ import social.tbone.ui.theme.appBorder
  *
  * Four kinds only — image, video, audio and "any file" — because the only thing
  * T-Post does with a file is put it on Blossom. The server row is the pool from
- * Settings → Blossom; AUTO means "default server, then fail over".
+ * Settings → Blossom; AUTO means "default server, then fail over". With Beaver
+ * Mode on, the account's published Blossom servers are offered as well, and
+ * AUTO follows the published list. A picked server is the only one tried.
  */
 @Composable
 fun MediaUploadPanel(
     servers: List<String>,
     selectedServer: String?,
     uploading: Boolean,
+    beaverMode: Boolean = false,
+    autoServerLabel: String = "random",
     onSelectServer: (String?) -> Unit,
     onPickKind: (UploadKind) -> Unit,
     onDownloadLinkedMedia: () -> Unit,
@@ -95,9 +99,26 @@ fun MediaUploadPanel(
             Spacer(Modifier.height(6.dp))
             ServerChips(
                 servers = servers,
+                // Upstream labels the auto chip with the rule it follows.
+                autoLabel = if (beaverMode) "AUTO · ${autoServerLabel.uppercase()}" else "AUTO",
                 selectedServer = selectedServer,
                 onSelect = onSelectServer,
             )
+            // Say why the list is what it is, and what to do when it is empty.
+            if (beaverMode) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "beaver mode — auto uploads follow your published Blossom list (kind 10063). " +
+                        "Pick a server to upload to that one only.",
+                    style = BonyType.metaDim.copy(color = BonyColors.TextMute),
+                )
+            } else if (servers.isEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "no Blossom servers configured — add one in Settings → Blossom before uploading.",
+                    style = BonyType.metaDim.copy(color = BonyColors.Danger),
+                )
+            }
 
             Spacer(Modifier.height(14.dp))
             Text("type", style = BonyType.caption.copy(color = BonyColors.TextMute))
@@ -250,13 +271,14 @@ fun MediaUploadPanel(
 @Composable
 private fun ServerChips(
     servers: List<String>,
+    autoLabel: String,
     selectedServer: String?,
     onSelect: (String?) -> Unit,
 ) {
     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         item {
             ServerChip(
-                label = "AUTO",
+                label = autoLabel,
                 selected = selectedServer == null,
                 onClick = { onSelect(null) },
             )

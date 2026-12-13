@@ -4,6 +4,50 @@ All notable changes to T-Post are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.15] — 2026-12-12
+
+### Added
+- **Relay management** (ported from upstream T-Bone, cut down to what T-Post
+  uses relays for): Settings → POSTING → relays. Add, remove, sync from the
+  published NIP-65 list (kind 10002), import and export the active account's
+  relays. T-Post has no feed, so relays are only publish targets — scheduled
+  notes, Dead Man's Switch notes, outbox posts and social bridges — and the
+  place its own published lists are read from. An account with no relays of its
+  own keeps publishing to the built-in relays, as before.
+- **Beaver Mode** (from upstream T-Bone) in Settings → Blossom. An upload
+  without a picked server goes to the account's published Blossom server list
+  (BUD-03, kind 10063), re-read from the relays for every upload; if that list
+  cannot be read, the local server list is used. The upload screens also offer
+  the published servers, and a picked server is the only one tried — upstream's
+  rules, unchanged.
+- Bridged accounts now say **"Bridged from <platform> by T-Post"**. The mirrored
+  Nostr profile's bio starts with the line, and every bridged note, article and
+  pinned-comment reply carries a NIP-48 `proxy` tag pointing at its source
+  object. Bridges created by earlier versions are updated in place: their
+  profile is re-published on the next app start or sync.
+- **Restore defaults** in Settings → Blossom re-adds the built-in servers
+  without touching custom ones.
+
+### Fixed
+- Any Blossom server can be removed, including the built-in defaults. Removing
+  the last one used to refill the pool with all eighteen defaults on the next
+  start; an empty pool now stays empty and an upload says why it cannot run.
+- Gallery thumbnails no longer spin forever on videos. Thumbnail generation ran
+  on the main thread, where Android forbids network access, so every thumbnail
+  failed before it started (images hid that behind the full-size fallback) and
+  a failed video tile kept drawing its spinner. Generation now runs on a
+  background thread with real timeouts, at most three thumbnails at a time; a
+  failed tile shows the file glyph and is retried later. Video thumbnails fetch
+  only the first 3 MB of a file unless the whole file is needed for the frame.
+- Bridged accounts no longer all publish at once. Each bridge gets a stable
+  time slot of its own, so bridges created together — or all overdue after a
+  reboot — wake up one after another, and bridged posts from this device are
+  kept at least three seconds apart however many bridges are syncing.
+
+### Changed
+- Database schema v25: `fb_bridges.attributionVersion` records which bridges
+  still need their profile re-published with the attribution line.
+
 ## [0.8.14] — 2026-12-02
 
 ### Added

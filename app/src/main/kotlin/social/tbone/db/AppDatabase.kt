@@ -29,7 +29,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         OutboxPostEntity::class,
         OutboxAttachmentEntity::class,
     ],
-    version = 24,
+    version = 25,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun eventDao(): EventDao
@@ -458,6 +458,21 @@ abstract class AppDatabase : RoomDatabase() {
                         "ON `media_folders` (`accountPubkey`, `name`)"
                 )
                 db.execSQL("ALTER TABLE `blossom_blobs` ADD COLUMN `folderId` INTEGER")
+            }
+        }
+
+        /**
+         * v25 — `fb_bridges.attributionVersion`: which version of the
+         * "Bridged from <platform> by T-Post" profile line a bridge's mirrored
+         * Nostr account was last published with. Existing rows start at 0, so
+         * every bridge created before this release has its kind-0 profile
+         * re-published with the attribution line on the next start or sync.
+         */
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `fb_bridges` ADD COLUMN `attributionVersion` INTEGER NOT NULL DEFAULT 0"
+                )
             }
         }
     }

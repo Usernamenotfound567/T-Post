@@ -32,6 +32,7 @@ object FacebookBridgeNoteBuilder {
         includeSourceLink: Boolean = false,
         timestampMode: BridgeTimestampMode = BridgeTimestampMode.BRIDGED_TIME,
         nowSec: Long = System.currentTimeMillis() / 1000L,
+        platformId: String? = null,
     ): UnsignedEvent {
         val parts = mutableListOf<String>()
 
@@ -98,13 +99,14 @@ object FacebookBridgeNoteBuilder {
         // platform's publication time with a sanity fallback to nowSec.
         val createdAt = timestampMode.resolveCreatedAt(post.createdAtSec, nowSec)
 
-        return UnsignedEvent(
+        val event = UnsignedEvent(
             pubkey = pubkey,
             createdAt = createdAt,
             kind = EventKind.TEXT_NOTE,
             tags = tags,
             content = content,
         )
+        return attribute(event, platformId, post.permalinkUrl, post.fingerprint)
     }
 
     /**
@@ -120,6 +122,8 @@ object FacebookBridgeNoteBuilder {
         relayHint: String = "",
         timestampMode: BridgeTimestampMode = BridgeTimestampMode.BRIDGED_TIME,
         nowSec: Long = System.currentTimeMillis() / 1000L,
+        platformId: String? = null,
+        parentPermalinkUrl: String? = null,
     ): UnsignedEvent {
         val parts = mutableListOf<String>()
 
@@ -177,13 +181,20 @@ object FacebookBridgeNoteBuilder {
         val minReplyTime = (parentCreatedAtSec + 1L).coerceAtMost(nowSec)
         val createdAt = maxOf(candidateTime, minReplyTime)
 
-        return UnsignedEvent(
+        val event = UnsignedEvent(
             pubkey = pubkey,
             createdAt = createdAt,
             kind = EventKind.TEXT_NOTE,
             tags = tags,
             content = content,
         )
+        // The reply's proxy id is its parent's permalink plus a comment marker,
+        // so a client can tell the two apart while still linking to the thread.
+        val replyPermalink = parentPermalinkUrl
+            ?.trim()
+            ?.takeIf { it.startsWith("http") }
+            ?.let { "$it#comment-${comment.fingerprint}" }
+        return attribute(event, platformId, replyPermalink, comment.fingerprint)
     }
 
     /**
@@ -207,6 +218,7 @@ object FacebookBridgeNoteBuilder {
         includeSourceLink: Boolean = false,
         timestampMode: BridgeTimestampMode = BridgeTimestampMode.BRIDGED_TIME,
         nowSec: Long = System.currentTimeMillis() / 1000L,
+        platformId: String? = null,
     ): UnsignedEvent {
         val body = post.longFormBody?.trim().orEmpty()
         val title = post.longFormTitle?.trim()?.takeIf { it.isNotEmpty() }
@@ -255,12 +267,32 @@ object FacebookBridgeNoteBuilder {
 
         val createdAt = timestampMode.resolveCreatedAt(post.createdAtSec, nowSec)
 
-        return UnsignedEvent(
+        val event = UnsignedEvent(
             pubkey = pubkey,
             createdAt = createdAt,
             kind = EventKind.LONG_FORM_ARTICLE,
             tags = tags,
             content = content,
+        )
+        return attribute(event, platformId, post.permalinkUrl, post.fingerprint)
+    }
+
+    /**
+     * Labels a bridged event "Bridged from <platform> by T-Post" the way Nostr
+     * clients read it: a NIP-48 `proxy` tag for the source object and a NIP-89
+     * `client` tag for the bridge. No-op when [platformId] is unknown.
+     */
+    private fun attribute(
+        event: UnsignedEvent,
+        platformId: String?,
+        permalinkUrl: String?,
+        fingerprint: String,
+    ): UnsignedEvent {
+        if (platformId.isNullOrBlank()) return event
+        return BridgeAttribution.decorate(
+            event = event,
+            platformId = platformId,
+            sourceObjectId = BridgeAttribution.sourceObjectId(platformId, permalinkUrl, fingerprint),
         )
     }
 

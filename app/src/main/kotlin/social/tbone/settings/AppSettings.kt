@@ -114,6 +114,14 @@ class AppSettings @Inject constructor(
         private val BLOSSOM_COMPRESS = booleanPreferencesKey("blossom_compress")
         private val BLOSSOM_AUDIO_COMPRESS = booleanPreferencesKey("blossom_audio_compress")
         private val BLOSSOM_POOL_SEEDED = intPreferencesKey("blossom_pool_seeded")
+
+        /**
+         * "Beaver Mode" (upstream T-Bone): an upload without a picked server
+         * follows the account's published Blossom list (BUD-03, kind 10063),
+         * re-read from the relays for every upload. If it cannot be read, the
+         * local pool is used.
+         */
+        private val BLOSSOM_BEAVER_MODE = booleanPreferencesKey("blossom_beaver_mode")
         // MEDIA gallery layout: how the file manager last sorted and displayed.
         private val MEDIA_SORT = stringPreferencesKey("media_sort")
         private val MEDIA_SORT_DESC = booleanPreferencesKey("media_sort_desc")
@@ -166,8 +174,8 @@ class AppSettings @Inject constructor(
          * The default Blossom pool — public, widely mirrored servers that accept
          * open uploads. Seeded into every install and merged once into installs
          * that still carry the old three-server list (see
-         * [BLOSSOM_POOL_VERSION]); the user can disable or remove any of them in
-         * Settings → Blossom.
+         * [BLOSSOM_POOL_VERSION]); the user can remove any of them, including
+         * all of them, in Settings → Blossom.
          */
         val BLOSSOM_DEFAULTS = setOf(
             "https://nostr.download",
@@ -391,13 +399,17 @@ class AppSettings @Inject constructor(
     val parentalUnlocked = _parentalUnlocked.asStateFlow()
     fun setParentalUnlocked(unlocked: Boolean) { _parentalUnlocked.value = unlocked }
 
-    /** Enabled Blossom servers (defaults + custom), for media uploads. */
+    /** Enabled Blossom servers (defaults + custom), for media uploads. May be empty. */
     private val _blossomServers = MutableStateFlow<Set<String>>(BLOSSOM_DEFAULTS)
     val blossomServers = _blossomServers.asStateFlow()
 
     /** The preferred Blossom server, or null to pick randomly from the pool. */
     private val _blossomDefaultServer = MutableStateFlow<String?>(null)
     val blossomDefaultServer = _blossomDefaultServer.asStateFlow()
+
+    /** True when auto uploads follow the account's published Blossom server list. */
+    private val _blossomBeaverMode = MutableStateFlow(false)
+    val blossomBeaverMode = _blossomBeaverMode.asStateFlow()
 
     /** Whether image/video uploads are compressed before sending. */
     private val _blossomCompress = MutableStateFlow(true)
@@ -548,7 +560,12 @@ class AppSettings @Inject constructor(
                 } else {
                     storedServers
                 }
-                _blossomServers.value = mergedServers.ifEmpty { BLOSSOM_DEFAULTS }
+                // An empty pool is a deliberate choice once the seed has run:
+                // every server, including the defaults, is removable. Do not
+                // refill it here — uploads then fail with "no Blossom servers
+                // enabled" until one is added back (or Beaver Mode supplies the
+                // published list).
+                _blossomServers.value = mergedServers
                 if (seededPool < BLOSSOM_POOL_VERSION) {
                     // Persist from a sibling coroutine: editing the same DataStore
                     // from inside its own collector is a deadlock hazard.
@@ -564,6 +581,7 @@ class AppSettings @Inject constructor(
                         ?.takeIf { it in storedServers }
                 _blossomCompress.value = prefs[BLOSSOM_COMPRESS] ?: true
                 _blossomAudioCompress.value = prefs[BLOSSOM_AUDIO_COMPRESS] ?: false
+                _blossomBeaverMode.value = prefs[BLOSSOM_BEAVER_MODE] ?: false
                 _mediaSort.value = prefs[MEDIA_SORT] ?: "date"
                 _mediaSortDescending.value = prefs[MEDIA_SORT_DESC] ?: true
                 _mediaLayout.value = prefs[MEDIA_LAYOUT] ?: "grid"
@@ -845,6 +863,21 @@ class AppSettings @Inject constructor(
     suspend fun setBlossomAudioCompress(enabled: Boolean) {
         _blossomAudioCompress.value = enabled
         dataStore.edit { it[BLOSSOM_AUDIO_COMPRESS] = enabled }
+    }
+
+    suspend fun setBlossomBeaverMode(enabled: Boolean) {
+        _blossomBeaverMode.value = enabled
+        dataStore.edit { it[BLOSSOM_BEAVER_MODE] = enabled }
+    }
+
+    /**
+     * Adds the built-in servers back to the pool. Only servers that are not
+     * already configured are added, so a custom server is never disturbed.
+     */
+    suspend fun restoreDefaultBlossomServers() {
+        val next = _blossomServers.value + BLOSSOM_DEFAULTS
+        _blossomServers.value = next
+        dataStore.edit { it[BLOSSOM_SERVERS] = next }
     }
 
     // ── MEDIA gallery view state ─────────────────────────────────────────────

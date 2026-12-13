@@ -286,6 +286,8 @@ fun MediaGalleryScreen(
             servers = state.servers,
             selectedServer = state.selectedServer,
             uploading = state.uploadingKind != null || downloadState.stage.isBusy,
+            beaverMode = state.beaverMode,
+            autoServerLabel = state.autoServerLabel,
             onSelectServer = viewModel::selectServer,
             onPickKind = { kind ->
                 pendingKind = kind
@@ -1768,6 +1770,10 @@ private fun PickerRow(
  * **first frame**. While a thumbnail is being generated the tile shows a
  * spinner; if generation fails, images fall back to the legacy remote preview
  * and videos keep the file glyph. Non-media categories always show the glyph.
+ *
+ * The spinner is only shown while a thumbnail is genuinely in progress: a
+ * failed one used to leave video tiles spinning forever, because the failed
+ * state was never drawn for them.
  */
 @Composable
 private fun MediaThumbnail(
@@ -1784,8 +1790,11 @@ private fun MediaThumbnail(
     val thumb = thumbnails[blob.id]
     val failed = blob.id in thumbnailFailed
 
-    LaunchedEffect(blob.id, thumb, failed) {
-        if (thumbSource && thumb == null && !failed) onRequestThumbnail(blob)
+    // Ask whenever a tile without a thumbnail is composed. The view model
+    // ignores repeated asks for the same blob and retries a failed one only
+    // after a pause, so this cannot loop.
+    LaunchedEffect(blob.id, thumb) {
+        if (thumbSource && thumb == null) onRequestThumbnail(blob)
     }
 
     when {
@@ -1804,13 +1813,16 @@ private fun MediaThumbnail(
             contentScale = ContentScale.Crop,
             modifier = modifier,
         )
-        thumbSource -> Box(modifier, contentAlignment = Alignment.Center) {
+        // Still working on it: a real in-progress thumbnail, nothing else.
+        thumbSource && !failed -> Box(modifier, contentAlignment = Alignment.Center) {
             CircularProgressIndicator(
                 modifier = Modifier.size(16.dp),
                 strokeWidth = 1.5.dp,
                 color = BonyColors.TextMute,
             )
         }
+        // No thumbnail available (failed, offline, or too large to fetch): the
+        // file glyph, so a tile is never stuck on a spinner.
         else -> Box(modifier, contentAlignment = Alignment.Center) {
             FileGlyph(mime = blob.mime, name = blob.name, size = glyphSize)
         }

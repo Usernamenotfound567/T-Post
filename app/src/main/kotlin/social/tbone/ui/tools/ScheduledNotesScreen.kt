@@ -160,7 +160,7 @@ fun ScheduledNotesScreen(
                 Text("no scheduled notes yet", style = BonyType.body.copy(color = BonyColors.Text))
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Write notes with photos, video, audio, files, or polls using the T-Bone composer. Notes stay stored locally on your device until the exact date & time arrives, then publish automatically.",
+                    text = "Write notes with photos, video, audio, files, or polls using the T-Bone composer. Notes stay stored locally on your device until the exact date & time arrives, then publish automatically to the relays configured in Settings → relays.",
                     style = BonyType.meta.copy(color = BonyColors.TextMute),
                 )
                 Spacer(Modifier.height(18.dp))

@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +37,7 @@ import social.tbone.media.MediaThumbnailRepository
 import social.tbone.media.SharedLinkBus
 import social.tbone.media.UploadKind
 import social.tbone.media.blossom.BlossomServerUrl
+import social.tbone.media.blossom.BlossomUploader
 import social.tbone.settings.AppSettings
 import java.io.File
 import javax.inject.Inject
@@ -72,6 +74,10 @@ data class MediaUiState(
     val servers: List<String> = emptyList(),
     /** Server chosen for the next upload; null = default, then random failover. */
     val selectedServer: String? = null,
+    /** True while Beaver Mode is on: auto uploads follow the published Blossom list. */
+    val beaverMode: Boolean = false,
+    /** How an upload without an explicit pick chooses its server ("beaver", "default" or "random"). */
+    val autoServerLabel: String = "random",
     /** Non-null while an upload batch is running — the kind being uploaded. */
     val uploadingKind: UploadKind? = null,
     /** Files finished in the current batch, for "3 / 7" progress. */
@@ -124,6 +130,7 @@ class MediaGalleryViewModel @Inject constructor(
     private val sharedLinkBus: SharedLinkBus,
     private val appSettings: AppSettings,
     private val thumbnailRepository: MediaThumbnailRepository,
+    private val blossomUploader: BlossomUploader,
     @ApplicationContext private val context: Context,
 ) : ViewModel() {
 
@@ -142,6 +149,9 @@ class MediaGalleryViewModel @Inject constructor(
     val thumbnailFailed: StateFlow<Set<Long>> = _thumbnailFailed.asStateFlow()
 
     private val thumbJobs = HashMap<Long, Job>()
+
+    /** When a thumbnail last failed, so an offline failure is retried later instead of never. */
+    private val thumbFailedAt = HashMap<Long, Long>()
 
     val pendingSharedUrl: StateFlow<String?> = sharedLinkBus.pendingUrl
 
@@ -176,6 +186,10 @@ class MediaGalleryViewModel @Inject constructor(
                     _thumbnails.update { thumbs ->
                         if (thumbs.keys.all { it in liveIds }) thumbs else thumbs.filterKeys { it in liveIds }
                     }
+                    _thumbnailFailed.update { failed ->
+                        if (failed.all { it in liveIds }) failed else failed.filterTo(HashSet()) { it in liveIds }
+                    }
+                    thumbFailedAt.keys.removeAll { it !in liveIds }
                     state.copy(
                         files = view.files,
                         sort = view.sort,
@@ -187,11 +201,25 @@ class MediaGalleryViewModel @Inject constructor(
                 }
             }
         }
+        // The server picker follows upstream's Write tab: the local pool plus,
+        // while Beaver Mode is on, the account's published servers — so any
+        // single one can be picked to override the Settings rules for an upload.
         viewModelScope.launch {
-            appSettings.blossomServers.collect { servers ->
+            blossomUploader.serverChoices.collect { choices ->
                 _uiState.update { state ->
-                    val selected = state.selectedServer?.takeIf { it in servers }
-                    state.copy(servers = servers.sorted(), selectedServer = selected)
+                    // Never silently drop an explicit selection while the lists update.
+                    val selected = state.selectedServer
+                    val offered = if (selected != null && selected !in choices.servers) {
+                        (choices.servers + selected).sorted()
+                    } else {
+                        choices.servers
+                    }
+                    state.copy(
+                        servers = offered,
+                        selectedServer = selected,
+                        beaverMode = choices.beaverMode,
+                        autoServerLabel = choices.autoLabel,
+                    )
                 }
             }
         }
@@ -734,29 +762,44 @@ class MediaGalleryViewModel @Inject constructor(
 
     /**
      * Asks for the gallery thumbnail of [blob] (tiny compressed image preview,
-     * first video frame). No-op when already cached or in flight; the result
-     * lands in [thumbnails].
+     * first video frame). No-op when already cached, in flight, or failed
+     * recently; the result lands in [thumbnails] or the row in
+     * [thumbnailFailed].
+     *
+     * Safe to call on every recomposition of a tile: a failed thumbnail is
+     * retried once [THUMBNAIL_RETRY_MS] has passed, so a tile that failed while
+     * offline recovers the next time it scrolls into view.
      */
     fun requestThumbnail(blob: BlossomBlobEntity) {
         if (!thumbnailRepository.isThumbSource(blob.mime, blob.name)) return
         if (_thumbnails.value.containsKey(blob.id)) return
+        thumbFailedAt[blob.id]?.let { failedAt ->
+            if (System.currentTimeMillis() - failedAt < THUMBNAIL_RETRY_MS) return
+        }
         if (thumbJobs.containsKey(blob.id)) return
         thumbnailRepository.cachedThumbnail(blob)?.let { cached ->
             _thumbnails.update { it + (blob.id to cached) }
             return
         }
-        thumbJobs[blob.id] = viewModelScope.launch {
+        // Registered before it runs: a job that finishes without suspending
+        // must not leave a completed entry behind that blocks every later ask.
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val file = thumbnailRepository.getOrGenerate(blob)
                 if (file != null) {
                     _thumbnails.update { it + (blob.id to file) }
+                    _thumbnailFailed.update { it - blob.id }
+                    thumbFailedAt.remove(blob.id)
                 } else {
+                    thumbFailedAt[blob.id] = System.currentTimeMillis()
                     _thumbnailFailed.update { it + blob.id }
                 }
             } finally {
                 thumbJobs.remove(blob.id)
             }
         }
+        thumbJobs[blob.id] = job
+        job.start()
     }
 
     // ── internals ────────────────────────────────────────────────────────────
@@ -776,6 +819,9 @@ class MediaGalleryViewModel @Inject constructor(
         }
     }
 }
+
+/** How long a failed thumbnail waits before its tile may ask again. */
+private const val THUMBNAIL_RETRY_MS = 60_000L
 
 /** One emission of the gallery's (files + view state) combination. */
 private data class GalleryView(

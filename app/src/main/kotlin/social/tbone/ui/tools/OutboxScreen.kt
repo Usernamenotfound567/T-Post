@@ -119,7 +119,7 @@ fun OutboxScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Queue a post here when you have poor or no internet. T-Post will upload media to Blossom and publish automatically once your connection is ready.",
+                        text = "Queue a post here when you have poor or no internet. T-Post will upload media to Blossom and publish automatically once your connection is ready. Posts go to the relays configured in Settings → relays.",
                         style = BonyType.meta.copy(color = BonyColors.TextMute),
                     )
                     Spacer(Modifier.height(18.dp))

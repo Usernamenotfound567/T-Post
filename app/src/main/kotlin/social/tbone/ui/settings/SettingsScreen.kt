@@ -75,6 +75,7 @@ fun SettingsScreen(
     onDuressPinSetup: () -> Unit = {},
     onBlossom: () -> Unit = {},
     onProfileEdit: () -> Unit = {},
+    onRelays: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
@@ -84,6 +85,7 @@ fun SettingsScreen(
     val scrambleAppPinKeypad by viewModel.appPinKeypadScrambled.collectAsStateWithLifecycle()
     val screenshotBlockEnabled by viewModel.screenshotBlockEnabled.collectAsStateWithLifecycle()
     val clientTagEnabled by viewModel.clientTagEnabled.collectAsStateWithLifecycle()
+    val relayCount by viewModel.relayCount.collectAsStateWithLifecycle()
     val imageLoadMode by viewModel.imageLoadMode.collectAsStateWithLifecycle()
     val videoQuality by viewModel.videoQuality.collectAsStateWithLifecycle()
     val imageCacheLightweight by viewModel.imageCacheLightweight.collectAsStateWithLifecycle()
@@ -133,7 +135,7 @@ fun SettingsScreen(
             onToggle = { toggleSection("content") },
         )
         SettingsNoteActionsSection(
-            clientTagEnabled, viewModel,
+            clientTagEnabled, viewModel, onRelays, relayCount,
             compact = declutterMode, expanded = sectionExpanded("note_actions"),
             onToggle = { toggleSection("note_actions") },
         )
@@ -364,10 +366,35 @@ private fun SettingsContentFiltersSection(onContentFilters: () -> Unit, compact:
 }
 
 @Composable
-private fun SettingsNoteActionsSection(clientTagEnabled: Boolean, viewModel: SettingsViewModel, compact: Boolean, expanded: Boolean, onToggle: () -> Unit) {
-    // ── Event attribution for the posts you publish ────────────────────────
+private fun SettingsNoteActionsSection(clientTagEnabled: Boolean, viewModel: SettingsViewModel, onRelays: () -> Unit, relayCount: Int, compact: Boolean, expanded: Boolean, onToggle: () -> Unit) {
+    // ── Where and how T-Post publishes ─────────────────────────────────────
     SettingsCategoryHeader("POSTING", compact, expanded, onToggle)
     if (compact && !expanded) return
+
+    // Relays: the publish targets for scheduled notes, the outbox and bridges.
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onRelays() }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("relays", style = BonyType.body.copy(color = BonyColors.TextDim))
+            Text(
+                text = when {
+                    relayCount == 0 -> "no relays yet · built-in defaults are used · tap to manage"
+                    relayCount == 1 -> "1 relay · used by scheduled notes, outbox & bridges"
+                    else -> "$relayCount relays · used by scheduled notes, outbox & bridges"
+                },
+                style = BonyType.meta.copy(color = BonyColors.TextMute),
+            )
+        }
+        Text("→", style = BonyType.body.copy(color = BonyColors.TextMute))
+    }
+    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(BonyColors.Rule))
+
+    // Event attribution for the posts you publish.
     SettingsSwitchRow(
         title = "add T-Post client tag",
         description = "Adds a public NIP-89 client tag to events you sign · on by default",

@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -17,6 +18,7 @@ import social.tbone.account.AccountRepository
 import social.tbone.db.BlossomBlobEntity
 import social.tbone.db.ScheduledNoteEntity
 import social.tbone.media.BlossomLibrary
+import social.tbone.media.blossom.BlossomUploader
 import social.tbone.schedule.ScheduledNoteAlarmScheduler
 import social.tbone.schedule.ScheduledNoteManager
 import social.tbone.security.AppLockManager
@@ -50,6 +52,7 @@ class ScheduledNoteViewModel @Inject constructor(
     private val blossomLibrary: BlossomLibrary,
     private val appSettings: AppSettings,
     private val appLockManager: AppLockManager,
+    blossomUploader: BlossomUploader,
 ) : ViewModel() {
 
     val scheduledNotes: StateFlow<List<ScheduledNoteEntity>> = manager.observeScheduledNotes()
@@ -61,15 +64,16 @@ class ScheduledNoteViewModel @Inject constructor(
     val activeAccount: StateFlow<Account?> = accountRepository.activeAccount
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    val blossomServers: StateFlow<List<String>> = appSettings.blossomServers
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
-        .let { flow ->
-            kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList()).also { out ->
-                viewModelScope.launch {
-                    appSettings.blossomServers.collect { set -> out.value = set.sorted() }
-                }
-            }
-        }
+    /**
+     * Servers offered for an explicit pick: the local pool plus, while Beaver
+     * Mode is on, the account's published Blossom servers.
+     */
+    val blossomServers: StateFlow<List<String>> = blossomUploader.serverChoices
+        .map { it.servers }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** True while auto uploads follow the published Blossom list. */
+    val blossomBeaverMode: StateFlow<Boolean> = appSettings.blossomBeaverMode
 
     val mediaBlobs: StateFlow<List<BlossomBlobEntity>> = blossomLibrary.uploads
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())

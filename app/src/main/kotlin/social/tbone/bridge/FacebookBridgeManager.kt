@@ -6,6 +6,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -60,6 +61,17 @@ import javax.inject.Singleton
  *    strips EXIF / compresses via [MediaProcessor], uploads to Blossom,
  *    publishes kind-1 notes with NIP-92 `imeta` tags via [BridgeRelayPublisher],
  *    and schedules the next wakeup alarm.
+ *
+ * Every mirrored account and every bridged post is labelled "Bridged from
+ * &lt;platform&gt; by T-Post" (see [BridgeAttribution]).
+ *
+ * ### Not all at once
+ * Bridges used to publish in a burst: every bridge ran on the same schedule,
+ * so a device with several of them downloaded, transcoded and uploaded for all
+ * of them in the same few seconds and every bridged account posted at once.
+ * Wakeups are now staggered per bridge ([BridgeSyncStagger]) and bridged posts
+ * go through one device-wide gate that keeps them [MIN_BRIDGE_PUBLISH_GAP_MS]
+ * apart, however many bridges happen to be syncing.
  */
 @Singleton
 class FacebookBridgeManager @Inject constructor(
@@ -78,6 +90,18 @@ class FacebookBridgeManager @Inject constructor(
 ) {
 
     private val syncLocks = ConcurrentHashMap<Long, Mutex>()
+
+    /**
+     * One device-wide gate for bridged posts. Held for the whole pipeline of a
+     * post — media download, re-encode, Blossom upload and the relay publish —
+     * so two bridges never do that heavy work at the same time, and the next
+     * bridged post always waits until the previous one is at least
+     * [MIN_BRIDGE_PUBLISH_GAP_MS] old. That is what keeps a feed full of
+     * bridged accounts from showing them as one block.
+     */
+    private val publishGate = Mutex()
+
+    @Volatile private var lastBridgePublishAtMs = 0L
 
     fun observeBridges(): Flow<List<FacebookBridgeEntity>> = dao.observeAll()
 
@@ -181,8 +205,9 @@ class FacebookBridgeManager @Inject constructor(
         val signer = signerFactory.forPubkey(localSigner.pubkey) ?: localSigner
         val metadataReport = publishProfileMetadata(
             signer = signer,
+            platformId = platform.id,
             name = profile.name,
-            bio = profile.bio,
+            sourceBio = profile.bio,
             pictureUrl = nostrAvatarUrl,
             bannerUrl = nostrBannerUrl,
             // Harbor canonical URLs carry "|identity" — the kind-0 website must stay a plain URL.
@@ -211,6 +236,11 @@ class FacebookBridgeManager @Inject constructor(
             createdAt = now,
             lastSyncAt = now,
             lastStatus = if (metadataReport.succeeded) "profile created" else "profile saved locally (relay retry pending)",
+            attributionVersion = if (metadataReport.succeeded) {
+                BridgeAttribution.CURRENT_VERSION
+            } else {
+                0
+            },
         )
         val bridgeId = dao.insert(initialEntity)
         var bridge = initialEntity.copy(id = bridgeId)
@@ -241,12 +271,14 @@ class FacebookBridgeManager @Inject constructor(
         var permalinkFetchesRemaining = MAX_PERMALINK_FETCHES_PER_SYNC
         for (post in toPublish) {
             runCatching {
-                val (eventId, parentCreatedAt, mediaCount) = publishPostToNostr(
-                    bridge = bridge,
-                    post = post,
-                    signer = signer,
-                    relays = relays,
-                )
+                val (eventId, parentCreatedAt, mediaCount) = paced {
+                    publishPostToNostr(
+                        bridge = bridge,
+                        post = post,
+                        signer = signer,
+                        relays = relays,
+                    )
+                }
                 var pinnedFp: String? = null
                 var pinnedEventId: String? = null
                 if (bridge.bridgePinnedComments) {
@@ -258,14 +290,17 @@ class FacebookBridgeManager @Inject constructor(
                     )
                     if (pinned != null) {
                         runCatching {
-                            val (replyId, replyMediaCount) = publishPinnedCommentReply(
-                                bridge = bridge,
-                                parentEventId = eventId,
-                                parentCreatedAtSec = parentCreatedAt,
-                                comment = pinned,
-                                signer = signer,
-                                relays = relays,
-                            )
+                            val (replyId, replyMediaCount) = paced {
+                                publishPinnedCommentReply(
+                                    bridge = bridge,
+                                    parentEventId = eventId,
+                                    parentCreatedAtSec = parentCreatedAt,
+                                    parentPermalinkUrl = post.permalinkUrl,
+                                    comment = pinned,
+                                    signer = signer,
+                                    relays = relays,
+                                )
+                            }
                             pinnedFp = pinned.fingerprint
                             pinnedEventId = replyId
                             uploadedImages += replyMediaCount
@@ -334,7 +369,7 @@ class FacebookBridgeManager @Inject constructor(
     ): BridgeSyncResult = withContext(Dispatchers.IO) {
         val lock = syncLocks.computeIfAbsent(bridgeId) { Mutex() }
         lock.withLock {
-            val bridge = dao.getById(bridgeId)
+            var bridge = dao.getById(bridgeId)
                 ?: return@withLock BridgeSyncResult(bridgeId = bridgeId, error = "Bridge no longer exists")
 
             var updated = bridge
@@ -352,6 +387,9 @@ class FacebookBridgeManager @Inject constructor(
                 val platform = BridgePlatform.fromId(bridge.platform)
                 val signer = signerFactory.forPubkey(bridge.nostrPubkey)
                     ?: error("Bridge Nostr key missing — recreate the bridge")
+                // A bridge created before the "Bridged from <platform> by
+                // T-Post" line existed gets its profile re-published first.
+                bridge = ensureAttributionCurrent(bridge)
                 val account = accountRepository.getAccount(bridge.nostrPubkey)
                 val relays = account?.effectiveRelays()?.ifEmpty { Tunables.NEW_INSTALL_RELAYS }
                     ?: Tunables.NEW_INSTALL_RELAYS
@@ -381,12 +419,14 @@ class FacebookBridgeManager @Inject constructor(
 
                 for (post in newPosts) {
                     try {
-                        val (eventId, parentCreatedAt, mediaCount) = publishPostToNostr(
-                            bridge = effectiveBridge,
-                            post = post,
-                            signer = signer,
-                            relays = relays,
-                        )
+                        val (eventId, parentCreatedAt, mediaCount) = paced {
+                            publishPostToNostr(
+                                bridge = effectiveBridge,
+                                post = post,
+                                signer = signer,
+                                relays = relays,
+                            )
+                        }
                         var pinnedFp: String? = null
                         var pinnedEventId: String? = null
                         if (effectiveBridge.bridgePinnedComments) {
@@ -398,14 +438,17 @@ class FacebookBridgeManager @Inject constructor(
                             )
                             if (pinned != null) {
                                 runCatching {
-                                    val (replyId, replyMediaCount) = publishPinnedCommentReply(
-                                        bridge = effectiveBridge,
-                                        parentEventId = eventId,
-                                        parentCreatedAtSec = parentCreatedAt,
-                                        comment = pinned,
-                                        signer = signer,
-                                        relays = relays,
-                                    )
+                                    val (replyId, replyMediaCount) = paced {
+                                        publishPinnedCommentReply(
+                                            bridge = effectiveBridge,
+                                            parentEventId = eventId,
+                                            parentCreatedAtSec = parentCreatedAt,
+                                            parentPermalinkUrl = post.permalinkUrl,
+                                            comment = pinned,
+                                            signer = signer,
+                                            relays = relays,
+                                        )
+                                    }
                                     pinnedFp = pinned.fingerprint
                                     pinnedEventId = replyId
                                     pinnedCommentsPublished++
@@ -471,14 +514,17 @@ class FacebookBridgeManager @Inject constructor(
 
                         if (pinned != null && pinned.fingerprint != row.pinnedCommentFingerprint) {
                             runCatching {
-                                val (replyId, replyMediaCount) = publishPinnedCommentReply(
-                                    bridge = effectiveBridge,
-                                    parentEventId = row.nostrEventId,
-                                    parentCreatedAtSec = row.fbCreatedAt,
-                                    comment = pinned,
-                                    signer = signer,
-                                    relays = relays,
-                                )
+                                val (replyId, replyMediaCount) = paced {
+                                    publishPinnedCommentReply(
+                                        bridge = effectiveBridge,
+                                        parentEventId = row.nostrEventId,
+                                        parentCreatedAtSec = row.fbCreatedAt,
+                                        parentPermalinkUrl = permalink,
+                                        comment = pinned,
+                                        signer = signer,
+                                        relays = relays,
+                                    )
+                                }
                                 dao.markPinnedCommentBridged(row.id, pinned.fingerprint, replyId)
                                 pinnedCommentsPublished++
                                 mediaUploaded += replyMediaCount
@@ -595,8 +641,9 @@ class FacebookBridgeManager @Inject constructor(
 
         val report = publishProfileMetadata(
             signer = signer,
+            platformId = bridge.platform,
             name = profile.name,
-            bio = profile.bio,
+            sourceBio = profile.bio,
             pictureUrl = avatarUrl,
             bannerUrl = bannerUrl,
             // Harbor canonical URLs carry "|identity" — the kind-0 website must stay a plain URL.
@@ -617,9 +664,63 @@ class FacebookBridgeManager @Inject constructor(
             nostrBannerUrl = bannerUrl,
             lastStatus = if (report.succeeded) "profile refreshed" else "profile updated locally",
             lastError = if (report.succeeded) null else "No relay accepted profile update",
+            attributionVersion = if (report.succeeded) BridgeAttribution.CURRENT_VERSION else bridge.attributionVersion,
         )
         dao.update(updated)
         updated
+    }
+
+    /**
+     * Re-publishes the mirrored profile of every bridge whose published
+     * metadata predates the "Bridged from &lt;platform&gt; by T-Post" line.
+     *
+     * Bridges created by older versions already exist on Nostr with the bare
+     * source bio. Kind 0 is replaceable, so re-signing it with the attribution
+     * line updates those accounts in place — no new account, no reposting. The
+     * stored `attributionVersion` records the success; a bridge whose relays
+     * are unreachable is simply retried on the next start or sync.
+     *
+     * @return how many bridge profiles were brought up to date.
+     */
+    suspend fun upgradeAttributionForAllBridges(): Int = withContext(Dispatchers.IO) {
+        if (!appSettings.initialized.value) return@withContext 0
+        var upgraded = 0
+        for (bridge in dao.getAll()) {
+            if (BridgePlatform.isRetired(bridge.platform)) continue
+            val result = runCatching { ensureAttributionCurrent(bridge) }
+                .onFailure { Timber.w(it, "fb-bridge: attribution upgrade failed for bridge=%d", bridge.id) }
+            if (result.getOrNull()?.attributionVersion == BridgeAttribution.CURRENT_VERSION) upgraded++
+        }
+        if (upgraded > 0) {
+            Timber.i("fb-bridge: updated %d bridge profile(s) with the Bridged-from attribution", upgraded)
+        }
+        upgraded
+    }
+
+    /** Publishes the current attribution for [bridge] if its profile is behind; returns the stored row. */
+    private suspend fun ensureAttributionCurrent(bridge: FacebookBridgeEntity): FacebookBridgeEntity {
+        if (bridge.attributionVersion >= BridgeAttribution.CURRENT_VERSION) return bridge
+        val signer = signerFactory.forPubkey(bridge.nostrPubkey) ?: return bridge
+        val relays = accountRepository.getAccount(bridge.nostrPubkey)?.effectiveRelays().orEmpty()
+            .ifEmpty { Tunables.NEW_INSTALL_RELAYS }
+        val report = runCatching {
+            publishProfileMetadata(
+                signer = signer,
+                platformId = bridge.platform,
+                name = bridge.fbName,
+                sourceBio = bridge.fbBio,
+                pictureUrl = bridge.nostrAvatarUrl,
+                bannerUrl = bridge.nostrBannerUrl,
+                // Harbor canonical URLs carry "|identity" — the kind-0 website must stay a plain URL.
+                website = bridge.fbUrl.substringBefore('|'),
+                relays = relays,
+            )
+        }.onFailure { Timber.w(it, "fb-bridge: could not re-publish profile for bridge=%d", bridge.id) }
+            .getOrNull() ?: return bridge
+        if (!report.succeeded) return bridge
+        val updated = bridge.copy(attributionVersion = BridgeAttribution.CURRENT_VERSION)
+        dao.update(updated)
+        return updated
     }
 
     /** Updates the sync interval and immediately re-schedules the wakeup alarm. */
@@ -1014,6 +1115,7 @@ class FacebookBridgeManager @Inject constructor(
                 uploadedMedia = uploadedMedia,
                 includeSourceLink = bridge.includeSourceLink,
                 timestampMode = timestampMode,
+                platformId = bridge.platform,
             )
         } else {
             FacebookBridgeNoteBuilder.buildNote(
@@ -1022,6 +1124,7 @@ class FacebookBridgeManager @Inject constructor(
                 uploadedMedia = uploadedMedia,
                 includeSourceLink = bridge.includeSourceLink,
                 timestampMode = timestampMode,
+                platformId = bridge.platform,
             )
         }
         if (unsigned.content.isBlank()) {
@@ -1066,6 +1169,7 @@ class FacebookBridgeManager @Inject constructor(
         bridge: FacebookBridgeEntity,
         parentEventId: String,
         parentCreatedAtSec: Long,
+        parentPermalinkUrl: String?,
         comment: FacebookPinnedCommentData,
         signer: NostrSigner,
         relays: List<String>,
@@ -1112,6 +1216,8 @@ class FacebookBridgeManager @Inject constructor(
             uploadedMedia = uploadedMedia,
             relayHint = relayHint,
             timestampMode = BridgeTimestampMode.fromId(bridge.timestampMode),
+            platformId = bridge.platform,
+            parentPermalinkUrl = parentPermalinkUrl,
         )
         if (unsigned.content.isBlank()) {
             error("Pinned comment had no publishable content")
@@ -1127,8 +1233,9 @@ class FacebookBridgeManager @Inject constructor(
 
     private suspend fun publishProfileMetadata(
         signer: NostrSigner,
+        platformId: String,
         name: String,
-        bio: String,
+        sourceBio: String,
         pictureUrl: String?,
         bannerUrl: String?,
         website: String,
@@ -1137,7 +1244,8 @@ class FacebookBridgeManager @Inject constructor(
         val profileContent = ProfileContent(
             name = name,
             displayName = name,
-            about = bio.takeIf { it.isNotBlank() },
+            // "Bridged from <platform> by T-Post", then the source account's own bio.
+            about = BridgeAttribution.profileAbout(platformId, sourceBio),
             picture = pictureUrl,
             banner = bannerUrl,
             website = website,
@@ -1366,6 +1474,21 @@ class FacebookBridgeManager @Inject constructor(
         return if (activeRelays.isNotEmpty()) activeRelays else Tunables.NEW_INSTALL_RELAYS
     }
 
+    /**
+     * Runs one bridged post through the device-wide [publishGate]: waits until
+     * the previous bridged post is [MIN_BRIDGE_PUBLISH_GAP_MS] old, then runs
+     * [block] on its own. Cancellation propagates normally.
+     */
+    private suspend fun <T> paced(block: suspend () -> T): T = publishGate.withLock {
+        val waitMs = lastBridgePublishAtMs + MIN_BRIDGE_PUBLISH_GAP_MS - System.currentTimeMillis()
+        if (waitMs > 0L) delay(waitMs)
+        try {
+            block()
+        } finally {
+            lastBridgePublishAtMs = System.currentTimeMillis()
+        }
+    }
+
     private fun readImageDimensions(file: File): Pair<Int, Int>? = runCatching {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, opts)
@@ -1397,5 +1520,11 @@ class FacebookBridgeManager @Inject constructor(
 
     companion object {
         private const val MAX_PERMALINK_FETCHES_PER_SYNC = 3
+
+        /**
+         * Minimum time between two bridged posts from this device, whatever
+         * bridge they belong to.
+         */
+        const val MIN_BRIDGE_PUBLISH_GAP_MS = 3_000L
     }
 }

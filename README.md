@@ -38,8 +38,12 @@ change list.
   `cdn.satellite.earth`, `blosstr.com`, `blossom.azzamo.media`, `nostrmedia.com`,
   `blossomservers.com`, `blossom.primal.net`, `void.cat`, `files.sovbit.host`,
   `image.nostr.build`, `media.nostr.band`, `nostpic.com`,
-  `blossom.data.haus`, `blossom.ditto.pub`. Add, disable or default any of them
-  in Settings → Blossom, or sync your published BUD-03 (kind 10063) list.
+  `blossom.data.haus`, `blossom.ditto.pub`. **Remove any of them — defaults
+  included** (an emptied pool stays empty), restore the defaults, add your own,
+  set a default, or sync your published BUD-03 (kind 10063) list in
+  Settings → Blossom. **Beaver Mode** makes uploads follow your published
+  Blossom server list, re-read from your relays for every upload (falling back
+  to the local servers when it cannot be read).
 - **All of upstream's privacy toolbox:**
   - **App lock PIN** with an optional scrambled keypad and a configurable
     auto-lock timeout that survives process death.
@@ -61,7 +65,11 @@ change list.
   account has its own gallery.
 - **Appearance:** Youniversal (light/dark/cream/auto, accent + Material You,
   adjustable corners, text scaling, two fonts) plus the classic T-Bone theme.
-- **Two tabs, that's it:** **MEDIA** and **SETTINGS**.
+- **Relay management** (Settings → POSTING → relays): T-Post has no feed, so
+  relays are only its publish targets — scheduled notes, Dead Man's Switch
+  notes, outbox posts and social bridges. Add, remove, sync from your published
+  NIP-65 list, import or export them.
+- **Tabs:** **MEDIA**, **TOOLS** and **SETTINGS**.
 
 There is no webxdc integration of any kind: no `.xdc` importer, no WebView
 player, no NIP-DC kinds, no store, no tool promotion, no `webxdc` asset or
@@ -98,8 +106,10 @@ python3 scripts/make-icon.py
 ## Privacy
 
 The binding rules live in [docs/PRIVACY.md](docs/PRIVACY.md) and are enforced
-by `scripts/privacy-check.sh` in CI on every push. Uploads never touch a relay:
-the only signature in the path is the BUD-11 authorization token.
+by `scripts/privacy-check.sh` in CI on every push. Uploads never publish to a
+relay: the only signature in the path is the BUD-11 authorization token. With
+Beaver Mode on, the account's published Blossom server list is first read (a
+read-only subscription) from the user's own relays.
 
 ## Project links
 

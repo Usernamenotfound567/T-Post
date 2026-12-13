@@ -82,6 +82,11 @@ class BonyApp : Application() {
             try {
                 facebookBridgeManager.rescheduleAllEnabledBridges()
             } catch (_: Exception) { }
+            // Bridges created before the "Bridged from <platform> by T-Post"
+            // profile line existed get their Nostr profile re-published once.
+            try {
+                facebookBridgeManager.upgradeAttributionForAllBridges()
+            } catch (_: Exception) { }
             try {
                 scheduledNoteManager.rescheduleAllPending()
             } catch (_: Exception) { }

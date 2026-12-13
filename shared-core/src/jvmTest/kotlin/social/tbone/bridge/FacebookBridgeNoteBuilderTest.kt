@@ -402,6 +402,84 @@ class FacebookBridgeNoteBuilderTest {
     }
 
     @Test
+    fun notesCarryBridgedFromAttributionTagsForTheirPlatform() {
+        val post = FacebookPostData(
+            fingerprint = "attr1",
+            createdAtSec = 1_795_000_000L,
+            text = "Hello",
+            permalinkUrl = "https://www.facebook.com/NASA/posts/1",
+        )
+
+        val note = FacebookBridgeNoteBuilder.buildNote(
+            pubkey = dummyPubkey,
+            post = post,
+            uploadedMedia = emptyList(),
+            platformId = "FACEBOOK",
+        )
+
+        val tags = note.tags.map { row -> row.map { it.jsonPrimitive.content } }
+        assertEquals(listOf("proxy", "https://www.facebook.com/NASA/posts/1", "facebook"), tags.first { it[0] == "proxy" })
+        // The client tag is the signer's job (as for every other event), not the builder's.
+        assertTrue(tags.none { it[0] == "client" })
+    }
+
+    @Test
+    fun longFormAndPinnedRepliesAreAttributedToo() {
+        val article = FacebookBridgeNoteBuilder.buildLongFormNote(
+            pubkey = dummyPubkey,
+            post = FacebookPostData(
+                fingerprint = "attr2",
+                createdAtSec = 1_795_000_000L,
+                permalinkUrl = "https://newsletter.substack.com/p/essay",
+                longFormTitle = "Essay",
+                longFormBody = "Body",
+            ),
+            platformId = "SUBSTACK",
+        )
+        val articleProxy = article.tags.first { it[0].jsonPrimitive.content == "proxy" }
+            .map { it.jsonPrimitive.content }
+        assertEquals(listOf("proxy", "https://newsletter.substack.com/p/essay", "substack"), articleProxy)
+
+        val reply = FacebookBridgeNoteBuilder.buildPinnedCommentReply(
+            pubkey = dummyPubkey,
+            parentEventId = "b".repeat(64),
+            parentCreatedAtSec = 1_795_000_000L,
+            comment = FacebookPinnedCommentData(fingerprint = "cmtattr", text = "A pinned link"),
+            uploadedMedia = emptyList(),
+            platformId = "TELEGRAM",
+            parentPermalinkUrl = "https://t.me/s/durov/42",
+        )
+        val replyProxy = reply.tags.first { it[0].jsonPrimitive.content == "proxy" }
+            .map { it.jsonPrimitive.content }
+        assertEquals(listOf("proxy", "https://t.me/s/durov/42#comment-cmtattr", "telegram"), replyProxy)
+    }
+
+    @Test
+    fun postsWithoutAPermalinkGetAStableUrnInsteadOfNoProxyTag() {
+        val note = FacebookBridgeNoteBuilder.buildNote(
+            pubkey = dummyPubkey,
+            post = FacebookPostData(fingerprint = "no-link", createdAtSec = 1_795_000_000L, text = "Hello"),
+            uploadedMedia = emptyList(),
+            platformId = "HARBOR",
+        )
+
+        val proxy = note.tags.first { it[0].jsonPrimitive.content == "proxy" }.map { it.jsonPrimitive.content }
+        assertEquals(listOf("proxy", "urn:tpost-bridge:harbor:no-link", "harbor"), proxy)
+    }
+
+    @Test
+    fun withoutAKnownPlatformNoAttributionTagsAreAdded() {
+        val note = FacebookBridgeNoteBuilder.buildNote(
+            pubkey = dummyPubkey,
+            post = FacebookPostData(fingerprint = "plain", createdAtSec = 1_795_000_000L, text = "Hello"),
+            uploadedMedia = emptyList(),
+        )
+
+        assertTrue(note.tags.none { it[0].jsonPrimitive.content == "proxy" })
+        assertTrue(note.tags.none { it[0].jsonPrimitive.content == "client" })
+    }
+
+    @Test
     fun timestampModeFromIdResolvesUnknownValuesToBridged() {
         assertEquals(BridgeTimestampMode.BRIDGED_TIME, BridgeTimestampMode.fromId(null))
         assertEquals(BridgeTimestampMode.BRIDGED_TIME, BridgeTimestampMode.fromId("nonsense"))

@@ -512,8 +512,8 @@ private fun EmptyBridgesState(
         Spacer(Modifier.height(8.dp))
         Text(
             text = "Mirror public accounts from Facebook, Bluesky, Substack, MySpace, or Telegram channels onto Nostr. T-Post will:\n" +
-                "• create a dedicated Nostr account matching name, bio & photo\n" +
-                "• wake up on your schedule via Android alarm\n" +
+                "• create a dedicated Nostr account matching name, bio & photo, labelled \"Bridged from <platform> by T-Post\"\n" +
+                "• wake up on your schedule via Android alarm, each bridge at its own time so they never all post at once\n" +
                 "• re-host photos to Blossom & bridge pinned author comments / self-replies\n" +
                 "• publish Substack essays as Nostr long-form articles (kind 30023), everything else as notes\n" +
                 "• export/import encrypted backups to move bridges between phones",
@@ -648,6 +648,14 @@ private fun BridgeCard(
                 Text(
                     text = handleLine,
                     style = BonyType.caption.copy(color = BonyColors.TextMute),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                // The mirrored Nostr account's bio starts with this line; show it
+                // here too so it is obvious at a glance what the bridge publishes.
+                Text(
+                    text = social.tbone.bridge.BridgeAttribution.line(bridge.platform),
+                    style = BonyType.caption.copy(color = BonyColors.Accent),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

@@ -6,8 +6,9 @@ describes the upload machinery; [MEDIA.md](MEDIA.md) describes the gallery that
 sits on top of it.
 
 The upload panel (`+` on the MEDIA tab) shows the server chips ("AUTO" + one per
-enabled server) and Settings → Blossom lists, adds, defaults and disables
-servers.
+enabled server). Settings → Blossom lists, adds, defaults and **removes**
+servers — the built-in defaults included — restores the defaults, syncs the
+published BUD-03 list and switches **Beaver Mode** on or off.
 
 ---
 
@@ -132,12 +133,28 @@ even with Amber/nsecBunker.
 
 ### Server selection
 
-1. the server chosen in the upload panel (or the one recorded for a delete),
-2. the user's default (Settings → Blossom),
-3. every remaining enabled server, in random order.
+1. the server chosen in the upload panel — a hard override: it is the only
+   server tried (upstream T-Bone's rule), as is the one recorded for a delete;
+2. otherwise, with Beaver Mode on, the account's published Blossom server list,
+   or the local pool when that list cannot be read;
+3. otherwise the user's default (Settings → Blossom), then every remaining
+   enabled server, in random order.
 
-The first two are unchanged behaviour; the difference is that step 3 now keeps
-failing over through the *whole* pool.
+Step 3 keeps failing over through the *whole* pool.
+
+The rules live in `BlossomServerPool.resolveUploadCandidates` (in `shared-core`,
+unit-tested) and are upstream T-Bone's. Two details are easy to miss:
+
+* **An empty pool.** Every server is removable, so the pool can be empty. An
+  upload then fails with "no Blossom servers enabled — add one in Settings →
+  Blossom" instead of quietly using a server that was removed. "Restore
+  defaults" in Settings → Blossom puts the built-in servers back.
+* **Beaver Mode** (upstream T-Bone's rules, unchanged). With it on, an upload
+  without a picked server goes to the account's published Blossom server list
+  (BUD-03, kind 10063), read from the account's relays for every upload. If
+  that list cannot be read, the local pool is used. A server picked explicitly
+  on an upload screen is a hard override in every mode: only that server is
+  tried and its error is reported instead of the file landing elsewhere.
 
 ---
 

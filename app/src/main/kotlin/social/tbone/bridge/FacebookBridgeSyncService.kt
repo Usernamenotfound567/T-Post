@@ -104,10 +104,10 @@ class FacebookBridgeSyncService : Service() {
         nm.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID,
-                "Facebook bridge sync",
+                "Social bridge sync",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Background wakeups that check bridged Facebook profiles for new posts"
+                description = "Background wakeups that check bridged social accounts for new posts"
                 setShowBadge(false)
             },
         )
@@ -124,7 +124,7 @@ class FacebookBridgeSyncService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_calendar)
-            .setContentTitle("Facebook bridge")
+            .setContentTitle("Social bridges")
             .setContentText("Checking for new posts…")
             .setOngoing(true)
             .setSilent(true)
@@ -133,9 +133,15 @@ class FacebookBridgeSyncService : Service() {
             .build()
     }
 
+    /**
+     * Arms a fresh wake-lock window for the sync that is starting. Each bridge
+     * alarm starts the service on its own, so a bridge that is publishing a
+     * batch of posts — kept apart in time on purpose — is not cut off by a
+     * timeout that began with an earlier bridge's sync.
+     */
     @Synchronized
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tpost:fb_bridge_sync").apply {
             setReferenceCounted(false)
