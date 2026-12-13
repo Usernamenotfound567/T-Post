@@ -61,6 +61,39 @@ jobs:
           GRADLE_OPTS="-Xmx3g -Dorg.gradle.jvmargs=\"-Xmx3g -XX:MaxMetaspaceSize=1g\" -Dkotlin.daemon.jvmargs=\"-Xmx1536m\"" ./gradlew :app:assembleDirectBeta -x lintVitalDirectBeta -x lintVitalAnalyzeDirectBeta -x lintVitalReportDirectBeta --stacktrace --no-configuration-cache
       - name: Run unit tests
         run: ./gradlew :app:testDirectBetaUnitTest --stacktrace --no-configuration-cache
+      - name: Report failing tests as annotations
+        if: failure()
+        run: |
+          # Prints each failing test as a run annotation, so a failure can be
+          # read from the run summary without opening the full log.
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+
+          def clean(text, limit=700):
+              return (text or "").strip().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(",", "%2C")[:limit]
+
+          found = 0
+          reports = 0
+          for path in sorted(set(glob.glob("*/build/test-results/*/*.xml"))):
+              try:
+                  root = ET.parse(path).getroot()
+              except ET.ParseError:
+                  continue
+              reports += 1
+              for case in root.iter("testcase"):
+                  for kind in ("failure", "error"):
+                      node = case.find(kind)
+                      if node is None:
+                          continue
+                      found += 1
+                      print("::error title=%s,file=%s::%s: %s" % (
+                          clean("%s.%s" % (case.get("classname"), case.get("name")), 250),
+                          path, kind, clean(node.get("message"))))
+          if not found and not reports:
+              print("::error title=Tests failed::No test report was produced, so the failure happened before the tests could run (for example while compiling).")
+          elif not found:
+              print("::error title=Tests step failed::Every test in the reports passed, so the step failed outside the tests themselves.")
+          PY
       - name: Build and test production release variants
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/beta.keystore
@@ -76,6 +109,39 @@ jobs:
           if [ ! -f "$SRC" ]; then SRC=$(find app/build/outputs/apk/direct/release -maxdepth 1 -name '*.apk' | head -n 1); fi
           "$TOOLS" verify --verbose --print-certs "$SRC"
           "$AAPT" dump badging "$SRC" | grep "package: name='social.tpost'"
+      - name: Report failing tests as annotations
+        if: failure()
+        run: |
+          # Prints each failing test as a run annotation, so a failure can be
+          # read from the run summary without opening the full log.
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+
+          def clean(text, limit=700):
+              return (text or "").strip().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(",", "%2C")[:limit]
+
+          found = 0
+          reports = 0
+          for path in sorted(set(glob.glob("*/build/test-results/*/*.xml"))):
+              try:
+                  root = ET.parse(path).getroot()
+              except ET.ParseError:
+                  continue
+              reports += 1
+              for case in root.iter("testcase"):
+                  for kind in ("failure", "error"):
+                      node = case.find(kind)
+                      if node is None:
+                          continue
+                      found += 1
+                      print("::error title=%s,file=%s::%s: %s" % (
+                          clean("%s.%s" % (case.get("classname"), case.get("name")), 250),
+                          path, kind, clean(node.get("message"))))
+          if not found and not reports:
+              print("::error title=Tests failed::No test report was produced, so the failure happened before the tests could run (for example while compiling).")
+          elif not found:
+              print("::error title=Tests step failed::Every test in the reports passed, so the step failed outside the tests themselves.")
+          PY
       - name: Verify identity, signature and checksum
         run: |
           set -euo pipefail

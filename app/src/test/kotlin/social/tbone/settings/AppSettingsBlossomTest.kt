@@ -97,7 +97,9 @@ class AppSettingsBlossomTest {
 
         settings.removeBlossomServer("https://one.example")
 
-        assertNull(settings.blossomDefaultServer.value)
+        // Like the pool, the in-memory default is republished from storage a
+        // moment after each edit, so wait for it to settle before reading it.
+        withTimeout(5_000L) { settings.blossomDefaultServer.first { it == null } }
         assertNull(newSettings().blossomDefaultServer.value)
         assertEquals(
             setOf("https://two.example"),
@@ -142,7 +144,7 @@ class AppSettingsBlossomTest {
 
         settings.setBlossomBeaverMode(true)
 
-        assertTrue(settings.blossomBeaverMode.value)
+        assertTrue(withTimeout(5_000L) { settings.blossomBeaverMode.first { it } })
         assertTrue(newSettings().blossomBeaverMode.value)
     }
 }
