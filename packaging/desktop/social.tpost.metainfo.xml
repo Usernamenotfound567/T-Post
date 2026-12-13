@@ -17,6 +17,11 @@
   <launchable type="desktop-id">social.tpost.desktop</launchable>
   <url type="homepage">https://gitworkshop.dev/npub13c0ralhk2zdealz98kp4jz2qkmn92uc86k9cn40hpa8c237vdcyszpe8s8/relay.ngit.dev/T-Post</url>
   <releases>
+    <release version="0.8.15" date="2026-12-13">
+      <description>
+        <p>Relay management for the account's publish targets, removable Blossom servers (the built-in defaults included) with a restore-defaults action, Beaver Mode for Blossom uploads following the published server list, "Bridged from &lt;platform&gt; by T-Post" attribution on mirrored social accounts, staggered social bridge syncs, and gallery video thumbnails that no longer spin forever.</p>
+      </description>
+    </release>
     <release version="0.8.14" date="2026-12-02">
       <description>
         <p>Desktop &amp; Linux package parity release: Bony dark theme across Desktop GUI and Alpine Web UI, file-explorer Media folders (create, rename, delete, move, copy), Outbox post queue with auto-retry, Harbor Social Bridge auto-detection, bridged/matched timestamp mode toggle on bridges, proper Implementation-Version JAR manifest metadata, and unified GitHub Release publishing of x86_64/arm64 .deb, .rpm, and Alpine .apk packages.</p>

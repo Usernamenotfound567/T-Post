@@ -6,7 +6,7 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 
 fun main(args: Array<String>) {
-    val version = DesktopAppController::class.java.`package`?.implementationVersion ?: "0.8.14"
+    val version = DesktopAppController::class.java.`package`?.implementationVersion ?: "0.8.15"
     if (args.contains("--version") || args.contains("-v")) {
         println("tpost-desktop $version")
         return

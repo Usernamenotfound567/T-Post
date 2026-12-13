@@ -4,7 +4,7 @@ All notable changes to T-Post are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.8.15] — 2026-12-12
+## [0.8.15] — 2026-12-13
 
 ### Added
 - **Relay management** (ported from upstream T-Bone, cut down to what T-Post
