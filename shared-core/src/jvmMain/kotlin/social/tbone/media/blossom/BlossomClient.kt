@@ -175,6 +175,7 @@ class BlossomClient(private val client: OkHttpClient) {
             val total = file.length()
             var sent = 0L
             var lastReportNanos = System.nanoTime()
+            var reportedComplete = false
             file.source().use { source ->
                 val chunk = Buffer()
                 while (true) {
@@ -186,9 +187,14 @@ class BlossomClient(private val client: OkHttpClient) {
                     if (sent >= total || now - lastReportNanos >= 200_000_000L) {
                         lastReportNanos = now
                         onProgress(sent, total)
+                        reportedComplete = sent >= total
                     }
                 }
             }
+            // The loop reports on a timer, so a body that finishes between
+            // ticks (or a file that changed size mid-upload) would otherwise
+            // end without a final update.
+            if (!reportedComplete) onProgress(sent, total)
         }
     }
 

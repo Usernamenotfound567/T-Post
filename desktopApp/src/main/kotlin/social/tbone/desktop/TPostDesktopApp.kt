@@ -127,7 +127,44 @@ private fun pickLocalFile(title: String, saveMode: Boolean = false, defaultName:
     return File(dir, name)
 }
 
-private fun formatSpeed(bytesPerSecond: Double): String {
+/**
+ * What the upload banner shows while a file is on its way to Blossom.
+ *
+ * The engine reports progress per upload attempt: when the first server fails
+ * and the upload moves on, the byte count starts again from zero. The tracker
+ * keeps what the user sees moving in one direction:
+ *
+ *  - [percent] never decreases. It holds at its highest value while a new
+ *    attempt catches up, instead of dropping back.
+ *  - [bytesSent] is everything actually sent so far across attempts, which is
+ *    what the transfer speed is calculated from.
+ */
+internal class UploadProgressTracker {
+    private var carriedBytes = 0L
+    private var lastAttemptBytes = 0L
+
+    var percent: Int = 0
+        private set
+
+    var bytesSent: Long = 0L
+        private set
+
+    /** Feeds one `(bytesSent, totalBytes)` report from the current attempt. */
+    fun update(sent: Long, total: Long) {
+        if (sent < lastAttemptBytes) {
+            // A smaller count than before means a new attempt has begun.
+            carriedBytes += lastAttemptBytes
+            lastAttemptBytes = 0L
+        }
+        if (sent > lastAttemptBytes) lastAttemptBytes = sent
+        bytesSent = carriedBytes + lastAttemptBytes
+        val attemptPercent = if (total > 0L) (lastAttemptBytes * 100 / total).toInt() else 0
+        if (attemptPercent > percent) percent = attemptPercent.coerceAtMost(100)
+    }
+}
+
+/** Human-readable transfer rate, e.g. `812 KB/s` or `3.4 MB/s`. */
+internal fun formatSpeed(bytesPerSecond: Double): String {
     val units = listOf("B/s", "KB/s", "MB/s", "GB/s", "TB/s")
     var value = bytesPerSecond
     var unit = 0
@@ -310,12 +347,13 @@ fun TPostDesktopApp(
                                 statusBanner = "Uploading ${file.name} to Blossom…"
                                 scope.launch {
                                     val startedAtNanos = System.nanoTime()
+                                    val progress = UploadProgressTracker()
                                     runCatching {
                                         engine.uploadFileToBlossom(file, preferred, folderId = currentFolderId) { sent, total ->
-                                            val percent = if (total > 0L) (sent * 100 / total).toInt() else 0
+                                            progress.update(sent, total)
                                             val elapsedSeconds = (System.nanoTime() - startedAtNanos) / 1_000_000_000.0
-                                            val speed = if (elapsedSeconds > 0.0) sent / elapsedSeconds else 0.0
-                                            statusBanner = "Uploading ${file.name} — $percent% · ${formatSpeed(speed)}"
+                                            val speed = if (elapsedSeconds > 0.0) progress.bytesSent / elapsedSeconds else 0.0
+                                            statusBanner = "Uploading ${file.name} — ${progress.percent}% · ${formatSpeed(speed)}"
                                         }
                                     }.onSuccess { blob -> refresh("Uploaded ${blob.filename} → ${blob.server}") }
                                         .onFailure { err -> refresh("Upload failed: ${err.message}") }
@@ -1323,13 +1361,20 @@ private fun SettingsDropdown(
                 readOnly = true,
                 singleLine = true,
                 trailingIcon = { Text(if (expanded) "▴" else "▾", fontFamily = FontFamily.Monospace, color = TextDim, fontSize = 12.sp) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = true },
+                modifier = Modifier.fillMaxWidth(),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = BorderDark,
                     unfocusedBorderColor = BorderDark,
                 ),
+            )
+            // A read-only text field handles pointer input itself, so a click
+            // handler on the field never runs on the desktop UI and the menu
+            // could not be opened. An invisible layer above the field owns
+            // the click instead.
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clickable { expanded = true },
             )
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 options.forEachIndexed { index, option ->
