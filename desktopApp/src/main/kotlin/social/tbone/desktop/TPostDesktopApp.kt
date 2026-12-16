@@ -21,9 +21,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -122,6 +125,18 @@ private fun pickLocalFile(title: String, saveMode: Boolean = false, defaultName:
     val dir = dialog.directory ?: return null
     val name = dialog.file ?: return null
     return File(dir, name)
+}
+
+private fun formatSpeed(bytesPerSecond: Double): String {
+    val units = listOf("B/s", "KB/s", "MB/s", "GB/s", "TB/s")
+    var value = bytesPerSecond
+    var unit = 0
+    while (value >= 1024.0 && unit < units.lastIndex) {
+        value /= 1024.0
+        unit++
+    }
+    return if (unit == 0) "%d %s".format(value.toLong(), units[unit])
+    else "%.1f %s".format(value, units[unit])
 }
 
 @Composable
@@ -294,8 +309,15 @@ fun TPostDesktopApp(
                             onUploadFile = { file, preferred ->
                                 statusBanner = "Uploading ${file.name} to Blossom…"
                                 scope.launch {
-                                    runCatching { engine.uploadFileToBlossom(file, preferred, folderId = currentFolderId) }
-                                        .onSuccess { blob -> refresh("Uploaded ${blob.filename} → ${blob.server}") }
+                                    val startedAtNanos = System.nanoTime()
+                                    runCatching {
+                                        engine.uploadFileToBlossom(file, preferred, folderId = currentFolderId) { sent, total ->
+                                            val percent = if (total > 0L) (sent * 100 / total).toInt() else 0
+                                            val elapsedSeconds = (System.nanoTime() - startedAtNanos) / 1_000_000_000.0
+                                            val speed = if (elapsedSeconds > 0.0) sent / elapsedSeconds else 0.0
+                                            statusBanner = "Uploading ${file.name} — $percent% · ${formatSpeed(speed)}"
+                                        }
+                                    }.onSuccess { blob -> refresh("Uploaded ${blob.filename} → ${blob.server}") }
                                         .onFailure { err -> refresh("Upload failed: ${err.message}") }
                                 }
                             },
@@ -1114,98 +1136,209 @@ private fun SettingsTab(
     var decoyTitle by remember { mutableStateOf("") }
     var decoyBody by remember { mutableStateOf("") }
 
-    SectionTitle("ACCOUNTS & ENCRYPTED KEY VAULT")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(value = acctLabel, onValueChange = { acctLabel = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("Account label (optional)") })
-        Button(onClick = { onGenerateAccount(acctLabel); acctLabel = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Generate Keypair", fontFamily = FontFamily.Monospace) }
-    }
-    Spacer(Modifier.height(6.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(value = importKey, onValueChange = { importKey = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("Import nsec1… or 64-hex private key") })
-        OutlinedButton(onClick = { onImportNsec(importKey, acctLabel); importKey = ""; acctLabel = "" }) { Text("Import Key", fontFamily = FontFamily.Monospace) }
-    }
-    Spacer(Modifier.height(8.dp))
-    state.accounts.forEach { a ->
-        val active = a.pubkeyHex == state.activePubkeyHex
-        SectionCard {
-            Text("${a.label} ${if (active) "[ACTIVE]" else ""}", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = if (active) AccentBony else TextPrimary)
-            Text(a.npub, fontFamily = FontFamily.Monospace, color = TextDim, fontSize = 11.sp)
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!active) OutlinedButton(onClick = { onSelectAccount(a.pubkeyHex) }) { Text("Use", fontSize = 11.sp) }
-                OutlinedButton(onClick = { onCopyNpub(a.npub) }) { Text("Copy npub", fontSize = 11.sp) }
-                OutlinedButton(onClick = { onCopyNsec(a.pubkeyHex) }) { Text("Copy nsec", fontSize = 11.sp) }
-                OutlinedButton(onClick = { onSelfSign(a.pubkeyHex) }) { Text("Schnorr Check", fontSize = 11.sp) }
-                OutlinedButton(onClick = { onRemoveAccount(a.pubkeyHex) }) { Text("Remove", fontSize = 11.sp, color = DangerCoral) }
-            }
+    SettingsSection(
+        title = "ACCOUNTS & ENCRYPTED KEY VAULT",
+        summary = "${state.accounts.size} account(s)" + (if (state.accounts.isNotEmpty()) " · active: ${state.accounts.firstOrNull { it.pubkeyHex == state.activePubkeyHex }?.label?.ifBlank { "unnamed" } ?: "unnamed"}" else ""),
+    ) {
+        if (state.accounts.isNotEmpty()) {
+            val activeIndex = state.accounts.indexOfFirst { it.pubkeyHex == state.activePubkeyHex }
+            SettingsDropdown(
+                label = "Active account",
+                options = state.accounts.map { a -> a.label.ifBlank { a.npub.take(20) + "…" } },
+                selected = if (activeIndex >= 0) state.accounts[activeIndex].label.ifBlank { state.accounts[activeIndex].npub.take(20) + "…" } else "",
+                onSelect = { onSelectAccount(state.accounts[it].pubkeyHex) },
+                modifier = Modifier.width(320.dp),
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = acctLabel, onValueChange = { acctLabel = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("Account label (optional)") })
+            Button(onClick = { onGenerateAccount(acctLabel); acctLabel = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Generate Keypair", fontFamily = FontFamily.Monospace) }
         }
         Spacer(Modifier.height(6.dp))
-    }
-
-    Spacer(Modifier.height(16.dp))
-    SectionTitle("NOSTR RELAYS (${state.relays.size})")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(value = relayInput, onValueChange = { relayInput = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("wss://relay.damus.io") })
-        Button(onClick = { onAddRelay(relayInput); relayInput = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Add") }
-        OutlinedButton(onClick = onResetRelays) { Text("Reset Defaults") }
-    }
-    Spacer(Modifier.height(6.dp))
-    state.relays.forEach { r ->
-        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text(r, fontFamily = FontFamily.Monospace, color = TextPrimary, fontSize = 12.sp)
-            OutlinedButton(onClick = { onRemoveRelay(r) }) { Text("Remove", fontSize = 11.sp) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = importKey, onValueChange = { importKey = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("Import nsec1… or 64-hex private key") })
+            OutlinedButton(onClick = { onImportNsec(importKey, acctLabel); importKey = ""; acctLabel = "" }) { Text("Import Key", fontFamily = FontFamily.Monospace) }
+        }
+        Spacer(Modifier.height(8.dp))
+        state.accounts.forEach { a ->
+            val active = a.pubkeyHex == state.activePubkeyHex
+            SectionCard {
+                Text("${a.label} ${if (active) "[ACTIVE]" else ""}", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = if (active) AccentBony else TextPrimary)
+                Text(a.npub, fontFamily = FontFamily.Monospace, color = TextDim, fontSize = 11.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!active) OutlinedButton(onClick = { onSelectAccount(a.pubkeyHex) }) { Text("Use", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { onCopyNpub(a.npub) }) { Text("Copy npub", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { onCopyNsec(a.pubkeyHex) }) { Text("Copy nsec", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { onSelfSign(a.pubkeyHex) }) { Text("Schnorr Check", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { onRemoveAccount(a.pubkeyHex) }) { Text("Remove", fontSize = 11.sp, color = DangerCoral) }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
         }
     }
 
-    Spacer(Modifier.height(16.dp))
-    SectionTitle("BLOSSOM SERVERS (${state.blossomServers.size})")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(value = blossomInput, onValueChange = { blossomInput = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("https://blossom.primal.net") })
-        Button(onClick = { onAddBlossom(blossomInput); blossomInput = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Add") }
-        OutlinedButton(onClick = onPublishBlossomList) { Text("Publish BUD-03 (10063)", fontSize = 11.sp) }
+    SettingsSection(
+        title = "NOSTR RELAYS",
+        summary = "${state.relays.size} relay(s)",
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = relayInput, onValueChange = { relayInput = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("wss://relay.damus.io") })
+            Button(onClick = { onAddRelay(relayInput); relayInput = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Add") }
+            OutlinedButton(onClick = onResetRelays) { Text("Reset Defaults") }
+        }
+        Spacer(Modifier.height(6.dp))
+        state.relays.forEach { r ->
+            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(r, fontFamily = FontFamily.Monospace, color = TextPrimary, fontSize = 12.sp)
+                OutlinedButton(onClick = { onRemoveRelay(r) }) { Text("Remove", fontSize = 11.sp) }
+            }
+        }
     }
-    Spacer(Modifier.height(6.dp))
-    state.blossomServers.forEach { srv ->
-        val isDef = srv == state.defaultBlossomServer
-        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text(srv + if (isDef) " [DEFAULT]" else "", fontFamily = FontFamily.Monospace, color = if (isDef) AccentBony else TextPrimary, fontSize = 12.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (!isDef) OutlinedButton(onClick = { onSetDefaultBlossom(srv) }) { Text("Set Default", fontSize = 11.sp) }
+
+    SettingsSection(
+        title = "BLOSSOM SERVERS",
+        summary = "${state.blossomServers.size} server(s)" + (if (state.defaultBlossomServer.isNotBlank()) " · default: ${state.defaultBlossomServer}" else ""),
+    ) {
+        if (state.blossomServers.isNotEmpty()) {
+            SettingsDropdown(
+                label = "Default upload server",
+                options = state.blossomServers,
+                selected = state.defaultBlossomServer,
+                onSelect = { onSetDefaultBlossom(state.blossomServers[it]) },
+                modifier = Modifier.width(320.dp),
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = blossomInput, onValueChange = { blossomInput = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("https://blossom.primal.net") })
+            Button(onClick = { onAddBlossom(blossomInput); blossomInput = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Add") }
+            OutlinedButton(onClick = onPublishBlossomList) { Text("Publish BUD-03 (10063)", fontSize = 11.sp) }
+        }
+        Spacer(Modifier.height(6.dp))
+        state.blossomServers.forEach { srv ->
+            val isDef = srv == state.defaultBlossomServer
+            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(srv + if (isDef) " [DEFAULT]" else "", fontFamily = FontFamily.Monospace, color = if (isDef) AccentBony else TextPrimary, fontSize = 12.sp)
                 OutlinedButton(onClick = { onRemoveBlossom(srv) }) { Text("Remove", fontSize = 11.sp) }
             }
         }
     }
 
-    Spacer(Modifier.height(16.dp))
-    SectionTitle("TOR PROXY & KILL-SWITCH")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(checked = torReq, onCheckedChange = { torReq = it })
-        Text("Require Tor (fail-closed kill-switch)", color = TextPrimary, fontSize = 12.sp)
-        OutlinedTextField(value = torHost, onValueChange = { torHost = it }, modifier = Modifier.width(130.dp), singleLine = true, label = { Text("Host") })
-        OutlinedTextField(value = torPort, onValueChange = { torPort = it }, modifier = Modifier.width(90.dp), singleLine = true, label = { Text("Port") })
-        Button(onClick = { onSaveTor(torReq, torHost, torPort.toIntOrNull() ?: 9050) }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Save Tor") }
-        OutlinedButton(onClick = onProbeTor) { Text("Probe Local Tor") }
+    SettingsSection(
+        title = "TOR PROXY & KILL-SWITCH",
+        summary = if (state.security.torRequired) "Required · ${state.security.customTorHost}:${state.security.customTorPort}" else "Optional · ${state.security.customTorHost}:${state.security.customTorPort}",
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            SettingsDropdown(
+                label = "Require Tor (fail-closed kill-switch)",
+                options = listOf("Optional", "Required"),
+                selected = if (torReq) "Required" else "Optional",
+                onSelect = { torReq = it == 1 },
+                modifier = Modifier.width(180.dp),
+            )
+            OutlinedTextField(value = torHost, onValueChange = { torHost = it }, modifier = Modifier.width(130.dp), singleLine = true, label = { Text("Host") })
+            OutlinedTextField(value = torPort, onValueChange = { torPort = it }, modifier = Modifier.width(90.dp), singleLine = true, label = { Text("Port") })
+            Button(onClick = { onSaveTor(torReq, torHost, torPort.toIntOrNull() ?: 9050) }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Save Tor") }
+            OutlinedButton(onClick = onProbeTor) { Text("Probe Local Tor") }
+        }
     }
 
-    Spacer(Modifier.height(16.dp))
-    SectionTitle("SECURITY: PIN LOCK, DECOY NOTES & DURESS WIPE")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(value = pinInput, onValueChange = { pinInput = it }, modifier = Modifier.width(180.dp), singleLine = true, placeholder = { Text("New PIN (4+ chars)") })
-        Button(onClick = { onSetPin(pinInput); pinInput = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Set PIN") }
-        if (state.security.pinEnabled) OutlinedButton(onClick = onClearPin) { Text("Clear PIN") }
-        Spacer(Modifier.width(16.dp))
-        OutlinedButton(onClick = onDuressWipe) { Text("DURESS WIPE ALL", color = DangerCoral, fontFamily = FontFamily.Monospace) }
+    SettingsSection(
+        title = "SECURITY: PIN LOCK, DECOY NOTES & DURESS WIPE",
+        summary = if (state.security.pinEnabled) "PIN set · ${state.security.decoyNotes.size} decoy note(s)" else "No PIN · ${state.security.decoyNotes.size} decoy note(s)",
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = pinInput, onValueChange = { pinInput = it }, modifier = Modifier.width(180.dp), singleLine = true, placeholder = { Text("New PIN (4+ chars)") })
+            Button(onClick = { onSetPin(pinInput); pinInput = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Set PIN") }
+            if (state.security.pinEnabled) OutlinedButton(onClick = onClearPin) { Text("Clear PIN") }
+            Spacer(Modifier.width(16.dp))
+            OutlinedButton(onClick = onDuressWipe) { Text("DURESS WIPE ALL", color = DangerCoral, fontFamily = FontFamily.Monospace) }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = decoyTitle, onValueChange = { decoyTitle = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("Decoy note title") })
+            OutlinedTextField(value = decoyBody, onValueChange = { decoyBody = it }, modifier = Modifier.weight(2f), singleLine = true, placeholder = { Text("Decoy note body") })
+            OutlinedButton(onClick = { onSaveDecoy(decoyTitle, decoyBody); decoyTitle = ""; decoyBody = "" }) { Text("Add Decoy") }
+        }
+        state.security.decoyNotes.forEach { d ->
+            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("${d.title}: ${d.body.take(80)}", color = TextDim, fontSize = 12.sp)
+                OutlinedButton(onClick = { onDeleteDecoy(d.id) }) { Text("Delete", fontSize = 11.sp) }
+            }
+        }
     }
-    Spacer(Modifier.height(8.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(value = decoyTitle, onValueChange = { decoyTitle = it }, modifier = Modifier.weight(1f), singleLine = true, placeholder = { Text("Decoy note title") })
-        OutlinedTextField(value = decoyBody, onValueChange = { decoyBody = it }, modifier = Modifier.weight(2f), singleLine = true, placeholder = { Text("Decoy note body") })
-        OutlinedButton(onClick = { onSaveDecoy(decoyTitle, decoyBody); decoyTitle = ""; decoyBody = "" }) { Text("Add Decoy") }
+}
+
+@Composable
+private fun SettingsSection(
+    title: String,
+    summary: String,
+    content: @Composable () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        color = CardDark,
+        shape = RoundedCornerShape(10.dp),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(title, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = AccentBony, fontSize = 13.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(summary, color = TextDim, fontSize = 11.sp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (expanded) "▼" else "▶", color = AccentBony, fontSize = 12.sp)
+                }
+            }
+            if (expanded) {
+                Spacer(Modifier.height(10.dp))
+                content()
+            }
+        }
     }
-    state.security.decoyNotes.forEach { d ->
-        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("${d.title}: ${d.body.take(80)}", color = TextDim, fontSize = 12.sp)
-            OutlinedButton(onClick = { onDeleteDecoy(d.id) }) { Text("Delete", fontSize = 11.sp) }
+}
+
+@Composable
+private fun SettingsDropdown(
+    label: String,
+    options: List<String>,
+    selected: String,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(modifier = modifier) {
+        Text(label, fontFamily = FontFamily.Monospace, color = TextDim, fontSize = 11.sp)
+        Spacer(Modifier.height(2.dp))
+        Box {
+            OutlinedTextField(
+                value = selected,
+                onValueChange = {},
+                readOnly = true,
+                singleLine = true,
+                trailingIcon = { Text(if (expanded) "▴" else "▾", fontFamily = FontFamily.Monospace, color = TextDim, fontSize = 12.sp) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = true },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = BorderDark,
+                    unfocusedBorderColor = BorderDark,
+                ),
+            )
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                options.forEachIndexed { index, option ->
+                    DropdownMenuItem(
+                        text = { Text(option, fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+                        onClick = { onSelect(index); expanded = false },
+                    )
+                }
+            }
         }
     }
 }
