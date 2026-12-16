@@ -47,18 +47,19 @@ fi
 grep -qF "## [$VERSION_NAME]" "$CHANGELOG" ||
   fail "CHANGELOG.md has no ## [$VERSION_NAME] section"
 
-# A tagged release must be named exactly v<versionName>. RELEASE_TAG is used
-# for local verification and by the tagged release workflow. On PR/branch runs
-# GITHUB_REF_NAME is a branch name, so only consult it when GitHub says this
-# checkout is actually a tag.
+# A tagged release must be named exactly v<versionName>, or desktop-v<versionName>
+# for a desktop-only release (.github/workflows/release-desktop.yml). RELEASE_TAG
+# is used for local verification and by the tagged release workflows. On
+# PR/branch runs GITHUB_REF_NAME is a branch name, so only consult it when GitHub
+# says this checkout is actually a tag.
 TAG="${RELEASE_TAG:-}"
 if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
   TAG="${GITHUB_REF_NAME:-}"
 fi
 if [ -n "$TAG" ]; then
-  [[ "$TAG" == v* ]] || fail "release tag '$TAG' must begin with v"
-  [ "$TAG" = "v$VERSION_NAME" ] ||
-    fail "tag '$TAG' does not match version.properties versionName '$VERSION_NAME'"
+  [[ "$TAG" == v* || "$TAG" == desktop-v* ]] || fail "release tag '$TAG' must begin with v or desktop-v"
+  [ "$TAG" = "v$VERSION_NAME" ] || [ "$TAG" = "desktop-v$VERSION_NAME" ] ||
+    fail "tag '$TAG' is neither v$VERSION_NAME nor desktop-v$VERSION_NAME (version.properties versionName)"
 fi
 
 echo "VERSION-CHECK PASSED: $VERSION_NAME (versionCode $VERSION_CODE)${TAG:+ for tag $TAG}"

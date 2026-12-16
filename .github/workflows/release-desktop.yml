@@ -1,0 +1,135 @@
+name: Desktop Release
+
+# Push a tag such as desktop-v0.8.16 to build and publish ONLY the Linux
+# desktop packages: .deb and .rpm for x86_64 and arm64.
+#
+# This is the release path for changes that touch only the Desktop app and the
+# shared module. Nothing is built for Android or published to Alpine Linux,
+# and Zapstore is not updated: it follows the "Release APK Matrix" workflow,
+# not this one. The `desktop-v` prefix keeps the tag clear of that workflow's
+# `v*` trigger, so a desktop-only release never starts a full one.
+#
+# The tag must be desktop-v<versionName>, with versionName from
+# version.properties. Android and Alpine then stay on the last full release
+# until the next `v*` tag.
+#
+# Manual dispatch (Actions → Desktop Release → Run workflow) builds packages
+# from the selected branch and publishes them as a release named after it.
+
+on:
+  push:
+    tags:
+      - 'desktop-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to create the GitHub Release and upload its files
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v4
+
+      - name: Privacy, no-webxdc and version gates
+        env:
+          # Only a tag run is checked against version.properties; a manual
+          # run on a branch has no release tag to compare.
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          chmod +x scripts/*.sh packaging/bin/*.sh
+          bash scripts/privacy-check.sh
+          bash scripts/no-webxdc-check.sh
+          bash scripts/verify-release-version.sh
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Run :shared-core, :alpineApp, and :desktopApp tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :shared-core:jvmTest :alpineApp:test :desktopApp:test --stacktrace --no-configuration-cache
+
+      - name: Report failing tests as annotations
+        if: failure()
+        run: |
+          # Prints each failing test as a run annotation, so a failure can be
+          # read from the run summary without opening the full log.
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+
+          def clean(text, limit=700):
+              return (text or "").strip().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(",", "%2C")[:limit]
+
+          found = 0
+          reports = 0
+          for path in sorted(set(glob.glob("*/build/test-results/*/*.xml"))):
+              try:
+                  root = ET.parse(path).getroot()
+              except ET.ParseError:
+                  continue
+              reports += 1
+              for case in root.iter("testcase"):
+                  for kind in ("failure", "error"):
+                      node = case.find(kind)
+                      if node is None:
+                          continue
+                      found += 1
+                      print("::error title=%s,file=%s::%s: %s" % (
+                          clean("%s.%s" % (case.get("classname"), case.get("name")), 250),
+                          path, kind, clean(node.get("message"))))
+          if not found and not reports:
+              print("::error title=Tests failed::No test report was produced, so the failure happened before the tests could run (for example while compiling).")
+          elif not found:
+              print("::error title=Tests step failed::Every test in the reports passed, so the step failed outside the tests themselves.")
+          PY
+
+      - name: Install nfpm and rpm check tools
+        run: |
+          curl -sSL https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Build .deb and .rpm packages
+        run: |
+          bash scripts/package-linux.sh dist/linux
+          bash scripts/verify-package-deps.sh dist/linux
+
+      - name: Collect the desktop packages and their checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist/desktop
+          cp dist/linux/*.deb dist/linux/*.rpm dist/desktop/
+          (cd dist/desktop && sha256sum *.deb *.rpm > SHA256SUMS.txt)
+          cat dist/desktop/SHA256SUMS.txt
+
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          {
+            echo "## T-Post ${GITHUB_REF_NAME}"
+            echo ""
+            echo "Desktop-only release: the Linux \`.deb\` and \`.rpm\` packages for x86_64 and arm64."
+            echo ""
+            echo "The Android app and the Alpine Linux package are unchanged. This release has no APK; they stay on the last full release."
+            echo ""
+            echo "### Checksums"
+            echo "- \`SHA256SUMS.txt\` — verify with \`sha256sum -c SHA256SUMS.txt\`."
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ runner.temp }}/notes.md
+          files: |
+            dist/desktop/*.deb
+            dist/desktop/*.rpm
+            dist/desktop/SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          append_body: true

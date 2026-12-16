@@ -7,6 +7,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okio.Buffer
 import okio.BufferedSink
 import okio.source
 import social.tbone.media.blossom.BlossomServerUrl.blob
@@ -85,9 +86,10 @@ class BlossomClient(private val client: OkHttpClient) {
         authHeader: String,
         hash: String,
         extension: String = "",
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
     ): BlossomUploadResult = withContext(Dispatchers.IO) {
         val endpoint = upload(serverBaseUrl)
-        val body = fileBody(file, mime)
+        val body = fileBody(file, mime, onProgress)
         val request = Request.Builder()
             .url(endpoint)
             .header("Authorization", authHeader)
@@ -158,11 +160,41 @@ class BlossomClient(private val client: OkHttpClient) {
      * A request body that streams [file] from disk without buffering it, while
      * still reporting an exact `contentLength` (BUD-02 requires `Content-Length`).
      */
-    private fun fileBody(file: File, mime: String): RequestBody = object : RequestBody() {
+    private fun fileBody(
+        file: File,
+        mime: String,
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
+    ): RequestBody = object : RequestBody() {
         override fun contentType() = mime.toMediaType()
         override fun contentLength(): Long = file.length()
         override fun writeTo(sink: BufferedSink) {
-            file.source().use { sink.writeAll(it) }
+            if (onProgress == null) {
+                file.source().use { sink.writeAll(it) }
+                return
+            }
+            val total = file.length()
+            var sent = 0L
+            var lastReportNanos = System.nanoTime()
+            var reportedComplete = false
+            file.source().use { source ->
+                val chunk = Buffer()
+                while (true) {
+                    val read = source.read(chunk, 64 * 1024)
+                    if (read == -1L) break
+                    sink.write(chunk, read)
+                    sent += read
+                    val now = System.nanoTime()
+                    if (sent >= total || now - lastReportNanos >= 200_000_000L) {
+                        lastReportNanos = now
+                        onProgress(sent, total)
+                        reportedComplete = sent >= total
+                    }
+                }
+            }
+            // The loop reports on a timer, so a body that finishes between
+            // ticks (or a file that changed size mid-upload) would otherwise
+            // end without a final update.
+            if (!reportedComplete) onProgress(sent, total)
         }
     }
 
