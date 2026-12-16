@@ -4,6 +4,30 @@ All notable changes to T-Post are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.16] — 2026-12-16
+
+Desktop-only release: the Linux `.deb` and `.rpm` packages. The Android app
+and the Alpine Linux package are unchanged and stay on 0.8.15.
+
+### Added
+- Desktop: Blossom uploads show live progress in the status banner — percent
+  complete and the average transfer speed. When an upload fails over to the
+  next server the percentage holds and then continues instead of starting
+  over. (PR #1 by Usernamenotfound567.)
+- Desktop: the Settings tab groups its options into collapsible sections,
+  each with a one-line summary; the active account, the default Blossom
+  server and the Tor requirement are dropdown selectors. (PR #1.)
+
+### Fixed
+- Desktop: the new settings dropdowns could not be opened by clicking them.
+  A read-only text field consumes the click itself; an invisible layer above
+  the field now receives it.
+
+### Changed
+- New `Desktop Release` workflow: pushing a `desktop-v<version>` tag builds
+  and publishes the desktop packages only, without starting the Android,
+  Alpine or Zapstore release pipeline.
+
 ## [0.8.15] — 2026-12-13
 
 ### Added

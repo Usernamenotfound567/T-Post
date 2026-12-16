@@ -179,6 +179,28 @@ Verify the APK after downloading it:
 sha256sum -c SHA256SUMS.txt
 ```
 
+## Desktop-only release
+
+When a change touches only the Desktop app and the shared module, release the
+desktop packages on their own:
+
+```bash
+# Bump versionCode and versionName in version.properties, and add a
+# "## [<version>]" section to CHANGELOG.md, then:
+git commit -am "Release 0.8.16"
+git tag -a desktop-v0.8.16 -m "Desktop release 0.8.16"
+git push origin main --tags
+```
+
+The `desktop-v<version>` tag starts **Desktop Release**
+(`.github/workflows/release-desktop.yml`), which runs the gates and the
+shared-core, Alpine and desktop tests, builds the Linux `.deb` and `.rpm`
+packages for x86_64 and arm64, and publishes a GitHub Release holding only
+those packages and `SHA256SUMS.txt`. Nothing is built for Android, the Alpine
+package is not published, and Zapstore is not updated: those follow the next
+full `v<version>` release. The tag must match `versionName` in
+`version.properties`.
+
 ## What the release workflow does
 
 1. **Privacy gate** — `scripts/privacy-check.sh`; the release aborts on failure.
