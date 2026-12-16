@@ -345,6 +345,7 @@ class DesktopTPostEngine(
         file: File,
         preferredServer: String? = null,
         folderId: String? = null,
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
     ): DesktopBlossomBlob = withContext(Dispatchers.IO) {
         require(file.exists() && file.isFile) { "File not found: ${file.path}" }
         val state = store.read()
@@ -385,6 +386,7 @@ class DesktopTPostEngine(
                     authHeader = authHeader,
                     hash = hash,
                     extension = ext,
+                    onProgress = onProgress,
                 )
                 val blob = DesktopBlossomBlob(
                     sha256 = (res.sha256 ?: hash).lowercase(),
