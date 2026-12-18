@@ -172,6 +172,7 @@ class BlossomLibrary @Inject constructor(
         kind: UploadKind,
         server: String?,
         folderId: Long? = null,
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
     ): BlossomBlobEntity = withContext(Dispatchers.IO) {
         val signer = signerFactory.forActiveAccount()
             ?: error("no active account — add one first")
@@ -215,6 +216,7 @@ class BlossomLibrary @Inject constructor(
                 signer = signer,
                 alt = "Uploading ${displayName.ifBlank { kind.id }}",
                 extension = extension,
+                onProgress = onProgress,
             )
 
             val sha256 = sha256FromUrl(url) ?: BlossomClient.sha256Hex(prepared.file)
