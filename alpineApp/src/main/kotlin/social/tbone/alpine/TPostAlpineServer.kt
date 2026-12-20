@@ -36,7 +36,7 @@ class TPostAlpineServer(
     private val bindHost: String = "127.0.0.1",
     private val requestedPort: Int = 8742,
     val storagePaths: DesktopStoragePaths = DesktopStoragePaths(),
-    private val appVersion: String = "0.8.15",
+    private val appVersion: String = "0.8.17",
     val authToken: String = generateToken(),
     /**
      * Vault passphrase. Was the literal `"tpost-alpine-local"` until 0.8.2, which is

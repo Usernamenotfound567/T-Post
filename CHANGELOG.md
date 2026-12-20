@@ -4,6 +4,23 @@ All notable changes to T-Post are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.17] — 2026-12-20
+
+Android-only feature release.
+
+### Added
+- Android: Blossom uploads show live progress in the MEDIA tab upload pill —
+  percent complete and the average transfer speed, next to the existing
+  "n / total" batch counter. When an upload fails over to the next server
+  the percentage holds and then continues instead of starting over, matching
+  the Desktop behaviour from 0.8.16. (PR #2 by Usernamenotfound567, porting
+  PR #1.)
+
+### Fixed
+- Android: in a multi-file upload batch, the percent and speed now reset
+  for each new file instead of briefly showing the previous file's 100%
+  while the next file's first progress report is on its way.
+
 ## [0.8.16] — 2026-12-16
 
 Desktop-only release: the Linux `.deb` and `.rpm` packages. The Android app

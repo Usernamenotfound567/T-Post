@@ -17,6 +17,11 @@
   <launchable type="desktop-id">social.tpost.desktop</launchable>
   <url type="homepage">https://gitworkshop.dev/npub13c0ralhk2zdealz98kp4jz2qkmn92uc86k9cn40hpa8c237vdcyszpe8s8/relay.ngit.dev/T-Post</url>
   <releases>
+    <release version="0.8.17" date="2026-12-20">
+      <description>
+        <p>Android-only release. Blossom uploads show live progress (percent complete and average transfer speed) in the MEDIA tab's upload pill, continuing across a failover to another server, matching the Desktop upload pill from 0.8.16.</p>
+      </description>
+    </release>
     <release version="0.8.16" date="2026-12-16">
       <description>
         <p>Desktop release: Blossom uploads show live progress (percent complete and average transfer speed) that continues across a failover to another server, and the Settings tab groups its options into collapsible sections with dropdown selectors for the active account, the default Blossom server and the Tor requirement.</p>
