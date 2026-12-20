@@ -151,6 +151,7 @@ class BlossomUploader @Inject constructor(
         signer: NostrSigner,
         alt: String = "Uploading media",
         extension: String = "",
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
     ): String = withContext(Dispatchers.IO) {
         require(file.exists() && file.length() > 0) { "nothing to upload" }
         // Never act on the pre-load default pool: a user who removed every
@@ -194,6 +195,7 @@ class BlossomUploader @Inject constructor(
                     authHeader = authHeader,
                     hash = hash,
                     extension = extension,
+                    onProgress = onProgress,
                 )
                 val url = result.url ?: BlossomServerUrl.blob(server, hash, extension)
                 Timber.i("blossom: uploaded to $server -> $url")

@@ -38,6 +38,8 @@ import social.tbone.media.SharedLinkBus
 import social.tbone.media.UploadKind
 import social.tbone.media.blossom.BlossomServerUrl
 import social.tbone.media.blossom.BlossomUploader
+import social.tbone.media.blossom.UploadProgressTracker
+import social.tbone.media.blossom.formatSpeed
 import social.tbone.settings.AppSettings
 import java.io.File
 import javax.inject.Inject
@@ -83,6 +85,10 @@ data class MediaUiState(
     /** Files finished in the current batch, for "3 / 7" progress. */
     val uploadedInBatch: Int = 0,
     val batchSize: Int = 0,
+    /** Percent progress of the file currently uploading (0–100); never drops across a server failover. */
+    val uploadPercent: Int = 0,
+    /** Transfer speed of the current upload, e.g. "3.4 MB/s"; empty until the first report. */
+    val uploadSpeed: String = "",
     /** Row currently being deleted on its server. */
     val deletingId: Long? = null,
     /** True while probing & adding an external Blossom URL. */
@@ -274,6 +280,8 @@ class MediaGalleryViewModel @Inject constructor(
                     uploadingKind = kind,
                     uploadedInBatch = 0,
                     batchSize = uris.size,
+                    uploadPercent = 0,
+                    uploadSpeed = "",
                     message = null,
                     messageIsError = false,
                 )
@@ -283,8 +291,32 @@ class MediaGalleryViewModel @Inject constructor(
             val failures = mutableListOf<String>()
             var lastUrl: String? = null
             for (uri in uris) {
+                // One tracker per file: the uploader may fail over to another
+                // server mid-upload, and the percent must never move backwards.
+                val tracker = UploadProgressTracker()
+                val startedAtNanos = System.nanoTime()
+                // Clear the previous file's percent/speed so the pill doesn't
+                // show its leftover 100% while the next file's first report
+                // is still on its way.
+                _uiState.update { it.copy(uploadPercent = 0, uploadSpeed = "") }
                 try {
-                    val blob = library.upload(uri, kind, server, folderId = _uiState.value.currentFolderId)
+                    val blob = library.upload(
+                        uri = uri,
+                        kind = kind,
+                        server = server,
+                        folderId = _uiState.value.currentFolderId,
+                        onProgress = { sent, total ->
+                            tracker.update(sent, total)
+                            val elapsedSeconds = (System.nanoTime() - startedAtNanos) / 1_000_000_000.0
+                            val speed = if (elapsedSeconds > 0.0) tracker.bytesSent / elapsedSeconds else 0.0
+                            _uiState.update {
+                                it.copy(
+                                    uploadPercent = tracker.percent,
+                                    uploadSpeed = formatSpeed(speed),
+                                )
+                            }
+                        },
+                    )
                     lastUrl = blob.url
                     done += 1
                     _uiState.update { it.copy(uploadedInBatch = done) }
@@ -316,6 +348,8 @@ class MediaGalleryViewModel @Inject constructor(
                     uploadingKind = null,
                     uploadedInBatch = 0,
                     batchSize = 0,
+                    uploadPercent = 0,
+                    uploadSpeed = "",
                     message = message.ifBlank { null },
                     messageIsError = failures.isNotEmpty(),
                 )

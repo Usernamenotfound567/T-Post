@@ -264,6 +264,8 @@ fun MediaGalleryScreen(
                         kind = kind,
                         done = state.uploadedInBatch,
                         total = state.batchSize,
+                        percent = state.uploadPercent,
+                        speed = state.uploadSpeed,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 84.dp),
@@ -1341,6 +1343,8 @@ private fun UploadProgressPill(
     kind: UploadKind,
     done: Int,
     total: Int,
+    percent: Int = 0,
+    speed: String = "",
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -1357,10 +1361,15 @@ private fun UploadProgressPill(
         )
         Spacer(Modifier.width(8.dp))
         Text(
-            text = if (total > 1) {
-                "uploading ${kind.label.lowercase()} ${done + 1}/$total"
-            } else {
-                "uploading ${kind.label.lowercase()}…"
+            text = buildString {
+                append("uploading ${kind.label.lowercase()}")
+                if (total > 1) append(" ${done + 1}/$total")
+                if (percent > 0 || speed.isNotEmpty()) {
+                    append(" — $percent%")
+                    if (speed.isNotEmpty()) append(" · $speed")
+                } else {
+                    append("…")
+                }
             },
             style = BonyType.meta.copy(color = BonyColors.TextDim),
         )
