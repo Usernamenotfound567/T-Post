@@ -295,6 +295,10 @@ class MediaGalleryViewModel @Inject constructor(
                 // server mid-upload, and the percent must never move backwards.
                 val tracker = UploadProgressTracker()
                 val startedAtNanos = System.nanoTime()
+                // Clear the previous file's percent/speed so the pill doesn't
+                // show its leftover 100% while the next file's first report
+                // is still on its way.
+                _uiState.update { it.copy(uploadPercent = 0, uploadSpeed = "") }
                 try {
                     val blob = library.upload(
                         uri = uri,
