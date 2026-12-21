@@ -20,6 +20,7 @@ import social.tbone.db.BlossomBlobEntity
 import social.tbone.db.ScheduledNoteDao
 import social.tbone.db.ScheduledNoteEntity
 import social.tbone.media.FileKinds
+import social.tbone.media.HeicMetadataStripper
 import social.tbone.media.MediaProcessor
 import social.tbone.media.PreparedMedia
 import social.tbone.media.blossom.BlossomClient
@@ -344,10 +345,14 @@ class ScheduledNoteManager @Inject constructor(
             } ?: error("Could not read selected file")
 
             staged = prepared.file
-            val mime = FileKinds.mimeFor(prepared.mime, displayName)
+            val baseMime = FileKinds.mimeFor(prepared.mime, displayName)
             val ext = prepared.extension.ifBlank { FileKinds.extensionOf(displayName) }
+            // HEIC keeps its HEIC identity: force the Content-Type and rewrite
+            // the server-chosen URL extension (BlossomServerUrl.withExtension).
+            val heicUpload = ext.lowercase() in setOf("heic", "heif")
+            val mime = if (heicUpload) "image/$ext" else baseMime
 
-            val url = blossomUploader.upload(
+            val uploadedUrl = blossomUploader.upload(
                 file = prepared.file,
                 mime = mime,
                 preferredServer = preferredServer,
@@ -355,6 +360,7 @@ class ScheduledNoteManager @Inject constructor(
                 alt = "Scheduled note attachment",
                 extension = ext,
             )
+            val url = if (heicUpload) BlossomServerUrl.withExtension(uploadedUrl, ext) else uploadedUrl
 
             // Also track in the user's MEDIA gallery so nothing gets lost.
             runCatching {
@@ -431,16 +437,31 @@ class ScheduledNoteManager @Inject constructor(
         }
     }
 
-    private fun stageArbitraryFile(uri: Uri, displayName: String, fallbackMime: String): PreparedMedia? = runCatching {
+    private fun stageArbitraryFile(uri: Uri, displayName: String, fallbackMime: String): PreparedMedia? {
         val safeName = displayName.substringAfterLast('/').ifBlank { "attachment-${System.currentTimeMillis()}" }
         val dir = File(context.cacheDir, "schedule-staging").apply { mkdirs() }
         val target = File(dir, safeName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { out -> input.copyTo(out) }
-        } ?: return@runCatching null
-        val mime = context.contentResolver.getType(uri) ?: FileKinds.mimeFor(fallbackMime, safeName)
-        PreparedMedia(file = target, mime = mime, extension = FileKinds.extensionOf(safeName))
-    }.getOrNull()
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { out -> input.copyTo(out) }
+            } ?: return@runCatching false
+            true
+        }.getOrDefault(false)
+        if (!copied) return null
+        var mime = context.contentResolver.getType(uri) ?: FileKinds.mimeFor(fallbackMime, safeName)
+        // HEIC stays HEIC and must lose ALL metadata; a failed strip blocks
+        // the upload instead of sending the original bytes.
+        if (HeicMetadataStripper.isHeic(mime, safeName)) {
+            // Extension-derived mime: never send octet-stream (servers sniff → mp4).
+            mime = FileKinds.mimeFor(null, safeName)
+            val stripped = HeicMetadataStripper.stripMetadata(target.readBytes())
+                ?: throw IllegalArgumentException(
+                    "Could not clear metadata from HEIC file \"$safeName\" — upload blocked for privacy",
+                )
+            target.writeBytes(stripped)
+        }
+        return PreparedMedia(file = target, mime = mime, extension = FileKinds.extensionOf(safeName))
+    }
 
     private fun displayNameOf(uri: Uri): String = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)

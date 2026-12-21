@@ -107,8 +107,49 @@ object MediaProcessor {
         uri: Uri,
         maxBytes: Long? = null,
         compress: Boolean = true,
-    ): PreparedMedia? = prepareImageFile(context, uri, maxBytes, compress)
-        ?.let { PreparedMedia(it, IMAGE_MIME, IMAGE_EXT) }
+    ): PreparedMedia? {
+        // HEIC/HEIF never goes through the JPEG pipeline (BitmapFactory cannot
+        // decode it below API 31): metadata is stripped and the HEIC bytes are
+        // uploaded as-is. A failed strip blocks the upload — never send the
+        // original bytes.
+        val (sourceMime, sourceName) = withContext(Dispatchers.IO) {
+            sourceMimeOf(context, uri) to sourceNameOf(context, uri)
+        }
+        if (HeicMetadataStripper.isHeic(sourceMime, sourceName)) {
+            return prepareHeicImage(context, uri, maxBytes)
+        }
+        return prepareImageFile(context, uri, maxBytes, compress)
+            ?.let { PreparedMedia(it, IMAGE_MIME, IMAGE_EXT) }
+    }
+
+    /**
+     * HEIC/HEIF images stay HEIC: all metadata items (EXIF, XMP, sefd, …) are
+     * removed with [HeicMetadataStripper] while the image data is untouched.
+     * Any strip failure throws so callers surface a clear error instead of
+     * uploading the original bytes.
+     */
+    private suspend fun prepareHeicImage(
+        context: Context,
+        uri: Uri,
+        maxBytes: Long?,
+    ): PreparedMedia {
+        val src = withContext(Dispatchers.IO) {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        } ?: throw IllegalArgumentException("could not read this file")
+        val stripped = HeicMetadataStripper.stripMetadata(src)
+            ?: throw IllegalArgumentException(
+                "Could not clear metadata from this HEIC image — upload blocked for privacy",
+            )
+        if (maxBytes != null && stripped.size > maxBytes) {
+            throw IllegalArgumentException(
+                "HEIC image (${stripped.size / 1024} KB) is over the ${maxBytes / 1024} KB limit",
+            )
+        }
+        val ext = if (sourceNameOf(context, uri)?.endsWith(".heif", ignoreCase = true) == true) "heif" else "heic"
+        val out = File(context.cacheDir, "tbone_media_${System.currentTimeMillis()}.$ext")
+        withContext(Dispatchers.IO) { out.writeBytes(stripped) }
+        return PreparedMedia(out, "image/$ext", ext)
+    }
 
     /**
      * Prepares a video for upload. Media3 Transformer is tried first when

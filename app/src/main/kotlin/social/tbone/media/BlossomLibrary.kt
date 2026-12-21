@@ -206,10 +206,16 @@ class BlossomLibrary @Inject constructor(
                 }
             } ?: error("could not read this file")
 
-            val mime = FileKinds.mimeFor(prepared.mime, displayName)
+            val baseMime = FileKinds.mimeFor(prepared.mime, displayName)
             val extension = prepared.extension.ifBlank { FileKinds.extensionOf(displayName) }
+            // HEIC uploads keep their HEIC identity end-to-end: force the
+            // image/heic|heif Content-Type and rewrite the server-chosen URL
+            // extension to .heic/.heif (BUD-01 accepts both suffixed and
+            // extension-less blob URLs, so this is display-only).
+            val heicUpload = extension.lowercase() in setOf("heic", "heif")
+            val mime = if (heicUpload) "image/$extension" else baseMime
 
-            val url = uploader.upload(
+            val uploadedUrl = uploader.upload(
                 file = prepared.file,
                 mime = mime,
                 preferredServer = server,
@@ -218,6 +224,7 @@ class BlossomLibrary @Inject constructor(
                 extension = extension,
                 onProgress = onProgress,
             )
+            val url = if (heicUpload) BlossomServerUrl.withExtension(uploadedUrl, extension) else uploadedUrl
 
             val sha256 = sha256FromUrl(url) ?: BlossomClient.sha256Hex(prepared.file)
             val blob = BlossomBlobEntity(
@@ -406,23 +413,39 @@ class BlossomLibrary @Inject constructor(
 
     // ── internals ────────────────────────────────────────────────────────────
 
-    private fun stageArbitraryFile(uri: Uri, displayName: String): PreparedMedia? = runCatching {
+    private fun stageArbitraryFile(uri: Uri, displayName: String): PreparedMedia? {
         val safeName = sanitizeFileName(displayName).ifBlank { "upload-${System.currentTimeMillis()}" }
         val dir = File(context.cacheDir, "blossom-staging").apply { mkdirs() }
         val target = File(dir, safeName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
-        } ?: return@runCatching null
-        val mime = FileKinds.mimeFor(
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
+            } ?: return@runCatching false
+            true
+        }.getOrDefault(false)
+        if (!copied) return null
+        var mime = FileKinds.mimeFor(
             context.contentResolver.getType(uri),
             safeName,
         )
-        PreparedMedia(
+        // HEIC uploads must stay HEIC and lose ALL metadata; a failed strip
+        // blocks the upload instead of sending the original bytes.
+        if (HeicMetadataStripper.isHeic(mime, safeName)) {
+            // Never leak the resolver's application/octet-stream as Content-Type —
+            // servers would then sniff the container and label the blob mp4.
+            mime = FileKinds.mimeFor(null, safeName)
+            val stripped = HeicMetadataStripper.stripMetadata(target.readBytes())
+                ?: throw IllegalArgumentException(
+                    "Could not clear metadata from HEIC file \"$safeName\" — upload blocked for privacy",
+                )
+            target.writeBytes(stripped)
+        }
+        return PreparedMedia(
             file = target,
             mime = mime,
             extension = FileKinds.extensionOf(safeName),
         )
-    }.getOrNull()
+    }
 
     /** Original file name from the picker, or "" when the provider hides it. */
     private fun displayNameOf(uri: Uri): String = runCatching {
