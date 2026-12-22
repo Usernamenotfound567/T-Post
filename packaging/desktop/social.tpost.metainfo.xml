@@ -17,6 +17,11 @@
   <launchable type="desktop-id">social.tpost.desktop</launchable>
   <url type="homepage">https://gitworkshop.dev/npub13c0ralhk2zdealz98kp4jz2qkmn92uc86k9cn40hpa8c237vdcyszpe8s8/relay.ngit.dev/T-Post</url>
   <releases>
+    <release version="0.8.18" date="2026-12-22">
+      <description>
+        <p>HEIC/HEIF image uploads on Android and Desktop, uploaded in their original format with EXIF/XMP/C2PA and other metadata removed by a pure-Kotlin ISO-BMFF stripper before the bytes leave the device. Stripping fails closed — an unrecognized metadata carrier blocks the upload rather than sending the original file.</p>
+      </description>
+    </release>
     <release version="0.8.17" date="2026-12-20">
       <description>
         <p>Android-only release. Blossom uploads show live progress (percent complete and average transfer speed) in the MEDIA tab's upload pill, continuing across a failover to another server, matching the Desktop upload pill from 0.8.16.</p>

@@ -4,6 +4,30 @@ All notable changes to T-Post are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.18] — 2026-12-22
+
+### Added
+- HEIC/HEIF image uploads on Android and Desktop. The image is uploaded in
+  its original format — no JPEG re-encode — with all metadata (EXIF, XMP,
+  Apple's `sefd` capture-time box, C2PA/JUMBF manifests, and anything else
+  carried as a HEIC metadata item) removed by a pure-Kotlin ISO-BMFF
+  stripper before the bytes leave the device. Stripping uses an allow-list
+  of known image item types: an item type the stripper has never heard of
+  is removed, not kept. If a file can't be verified clean, the upload is
+  blocked instead of sending the original bytes. (PR #4 by
+  Usernamenotfound567.)
+- Blossom uploads keep a HEIC/HEIF file labelled as such even when a server
+  mislabels the blob URL (`.mp4`, from sniffing the shared ISO-BMFF
+  container with video).
+
+### Security
+- The HEIC stripper fails the upload — rather than silently passing the box
+  through — if a file carries metadata outside the standard item model
+  (e.g. a vendor or location box placed directly under the container's
+  `meta` structure instead of as a declared item). The stripped output is
+  also re-parsed and re-checked before upload to catch any case where the
+  rewrite itself left something behind.
+
 ## [0.8.17] — 2026-12-20
 
 Android-only feature release.
