@@ -45,9 +45,16 @@ copies other people already saved are unaffected.
 2. **type** — `IMAGE`, `VIDEO`, `AUDIO`, `ANY FILE`.
    - Images, video and audio go through `MediaProcessor`: EXIF stripped,
      optional compression per Settings → Blossom.
+   - **HEIC/HEIF stays HEIC** — it never goes through the JPEG re-encode
+     pipeline (`BitmapFactory` cannot decode HEIC below API 31). All metadata
+     items (EXIF, XMP, `sefd`, …) are removed by the pure-Kotlin ISO-BMFF
+     stripper in `shared-core` (`HeicMetadataStripper`) while the image data
+     is kept byte-for-byte. If stripping fails, the upload is blocked with a
+     clear error — the original bytes are never sent.
    - `ANY FILE` is the new escape hatch: any bytes at all, copied to
      `cacheDir/blossom-staging`, uploaded verbatim with the real MIME type
      (falling back to an extension lookup, then `application/octet-stream`).
+     A HEIC picked here is stripped the same way before upload.
 
 When an upload finishes the link is copied to the clipboard automatically and a
 banner says so — the point of uploading is having the link in your hand.
@@ -117,6 +124,7 @@ the table with the rest of the database.
   in the path is the BUD-11 `kind 24242` authorization token, which servers
   verify and discard.
 - Filenames are sent as `Content-Disposition` metadata only; the bytes are
-  stripped of EXIF before upload (images) and re-containerised (video), so
+  stripped of EXIF before upload (images — including HEIC, which stays HEIC
+  and loses its `sefd`/EXIF/XMP items — and re-containerised for video), so
   location data never leaves the device.
 - The gallery index never leaves the device either — it is local Room data.

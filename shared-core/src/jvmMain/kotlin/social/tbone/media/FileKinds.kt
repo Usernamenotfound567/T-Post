@@ -156,6 +156,8 @@ object FileKinds {
             "png" -> "image/png"
             "gif" -> "image/gif"
             "webp" -> "image/webp"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
             "svg" -> "image/svg+xml"
             "mp4" -> "video/mp4"
             "webm" -> "video/webm"

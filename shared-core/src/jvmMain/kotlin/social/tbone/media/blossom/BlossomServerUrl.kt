@@ -61,6 +61,25 @@ object BlossomServerUrl {
     }
 
     /**
+     * Rewrites the trailing file extension of a blob URL to [extension].
+     *
+     * BUD-01 servers MUST accept both `<server>/<sha256>` and
+     * `<server>/<sha256>.<ext>` forms, so the rewrite only changes how the
+     * blob is labelled/displayed — never whether it resolves. Used to keep
+     * HEIC uploads labelled `.heic` even when a server sniffs the ISO-BMFF
+     * container and answers with a `.mp4` URL.
+     */
+    fun withExtension(url: String, extension: String): String {
+        if (extension.isBlank()) return url
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return trimmed
+        val suffix = ".${extension.trimStart('.')}"
+        val slash = trimmed.lastIndexOf('/')
+        val dot = trimmed.lastIndexOf('.')
+        return if (dot > slash) trimmed.substring(0, dot) + suffix else trimmed + suffix
+    }
+
+    /**
      * Strips trailing slashes so path concatenation can never produce `//`.
      */
     fun base(serverBaseUrl: String): String = serverBaseUrl.trim().trimEnd('/')

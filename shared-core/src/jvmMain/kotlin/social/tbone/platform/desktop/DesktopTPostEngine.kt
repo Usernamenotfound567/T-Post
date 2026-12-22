@@ -20,6 +20,7 @@ import social.tbone.bridge.SocialBridgeUrlNormalizer
 import social.tbone.bridge.UploadedBridgeMedia
 import social.tbone.media.BlossomLinkParser
 import social.tbone.media.FileKinds
+import social.tbone.media.HeicMetadataStripper
 import social.tbone.media.LinkedMediaDownloadRequest
 import social.tbone.media.LinkedMediaDownloadStage
 import social.tbone.media.LinkedMediaInfo
@@ -351,65 +352,88 @@ class DesktopTPostEngine(
         val state = store.read()
         val resolvedFolder = folderId?.takeIf { fid -> state.mediaFolders.any { it.id == fid } }
         val signer = ensureActiveSigner()
-        val hash = BlossomClient.sha256Hex(file)
-        val mime = FileKinds.mimeFor(null, file.name)
-        val ext = file.extension.lowercase()
-        val candidates = BlossomServerPool.orderedCandidates(
-            pool = state.blossomServers,
-            preferred = preferredServer?.let { BlossomServerUrl.normalize(it) },
-            default = BlossomServerUrl.normalize(state.defaultBlossomServer),
-        )
-        require(candidates.isNotEmpty()) { "Configure at least one Blossom server in Settings." }
-
-        val authHeader = BlossomAuth.header(
-            signer = signer,
-            type = BlossomAuth.TYPE_UPLOAD,
-            alt = "Upload ${file.name}",
-            hash = hash,
-            size = file.length(),
-            servers = candidates,
-        )
-        val http = relayPublisher.buildClient(
-            state.security.torRequired,
-            state.security.customTorHost,
-            state.security.customTorPort,
-        )
-        val client = BlossomClient(http)
-        val failures = mutableListOf<String>()
-
-        for (server in candidates) {
-            try {
-                val res = client.upload(
-                    file = file,
-                    mime = mime,
-                    serverBaseUrl = server,
-                    authHeader = authHeader,
-                    hash = hash,
-                    extension = ext,
-                    onProgress = onProgress,
+        // HEIC uploads must keep the HEIC format while stripping ALL metadata (EXIF/XMP, sefd, ...)
+        // before upload. If stripping fails, block the upload — never send the original bytes.
+        val heicTemp: File? = if (HeicMetadataStripper.isHeic(null, file.name)) {
+            val stripped = HeicMetadataStripper.stripMetadata(file.readBytes())
+                ?: throw IllegalArgumentException(
+                    "Could not clear metadata from HEIC file \"${file.name}\" — upload blocked for privacy",
                 )
-                val blob = DesktopBlossomBlob(
-                    sha256 = (res.sha256 ?: hash).lowercase(),
-                    url = res.url ?: BlossomServerUrl.blob(server, hash, ext),
-                    server = server,
-                    filename = file.name,
-                    mime = res.type?.takeIf { it.isNotBlank() } ?: mime,
-                    sizeBytes = res.size?.takeIf { it > 0L } ?: file.length(),
-                    source = "UPLOADED",
-                    folderId = resolvedFolder,
-                )
-                store.update { s ->
-                    val dedup = s.mediaBlobs.filterNot {
-                        it.sha256 == blob.sha256 && it.folderId == blob.folderId
-                    }
-                    s.copy(mediaBlobs = listOf(blob) + dedup)
-                }
-                return@withContext blob
-            } catch (e: Exception) {
-                failures += "${BlossomServerUrl.domain(server)}: ${e.message ?: e.javaClass.simpleName}"
-            }
+            File.createTempFile("tbone-heic-", ".heic").apply { writeBytes(stripped) }
+        } else {
+            null
         }
-        throw IllegalStateException("Upload failed on all Blossom servers: ${failures.joinToString("; ")}")
+        try {
+            val uploadFile = heicTemp ?: file
+            val hash = BlossomClient.sha256Hex(uploadFile)
+            val mime = FileKinds.mimeFor(null, file.name)
+            val ext = file.extension.lowercase()
+            val candidates = BlossomServerPool.orderedCandidates(
+                pool = state.blossomServers,
+                preferred = preferredServer?.let { BlossomServerUrl.normalize(it) },
+                default = BlossomServerUrl.normalize(state.defaultBlossomServer),
+            )
+            require(candidates.isNotEmpty()) { "Configure at least one Blossom server in Settings." }
+
+            val authHeader = BlossomAuth.header(
+                signer = signer,
+                type = BlossomAuth.TYPE_UPLOAD,
+                alt = "Upload ${file.name}",
+                hash = hash,
+                size = uploadFile.length(),
+                servers = candidates,
+            )
+            val http = relayPublisher.buildClient(
+                state.security.torRequired,
+                state.security.customTorHost,
+                state.security.customTorPort,
+            )
+            val client = BlossomClient(http)
+            val failures = mutableListOf<String>()
+
+            for (server in candidates) {
+                try {
+                    val res = client.upload(
+                        file = uploadFile,
+                        mime = mime,
+                        serverBaseUrl = server,
+                        authHeader = authHeader,
+                        hash = hash,
+                        extension = ext,
+                        onProgress = onProgress,
+                    )
+                    // HEIC uploads keep their HEIC identity: a server that
+                    // sniffs the ISO-BMFF ftyp may answer video/mp4 + a .mp4
+                    // URL, so for HEIC we ignore the descriptor's type and
+                    // rewrite the URL extension to the real one (BUD-01 accepts
+                    // both suffixed and extension-less blob URLs).
+                    val heicUpload = heicTemp != null
+                    val serverUrl = res.url ?: BlossomServerUrl.blob(server, hash, ext)
+                    val blob = DesktopBlossomBlob(
+                        sha256 = (res.sha256 ?: hash).lowercase(),
+                        url = if (heicUpload) BlossomServerUrl.withExtension(serverUrl, ext) else serverUrl,
+                        server = server,
+                        filename = file.name,
+                        mime = if (heicUpload) mime else (res.type?.takeIf { it.isNotBlank() } ?: mime),
+                        sizeBytes = res.size?.takeIf { it > 0L } ?: uploadFile.length(),
+                        source = "UPLOADED",
+                        folderId = resolvedFolder,
+                    )
+                    store.update { s ->
+                        val dedup = s.mediaBlobs.filterNot {
+                            it.sha256 == blob.sha256 && it.folderId == blob.folderId
+                        }
+                        s.copy(mediaBlobs = listOf(blob) + dedup)
+                    }
+                    return@withContext blob
+                } catch (e: Exception) {
+                    failures += "${BlossomServerUrl.domain(server)}: ${e.message ?: e.javaClass.simpleName}"
+                }
+            }
+            throw IllegalStateException("Upload failed on all Blossom servers: ${failures.joinToString("; ")}")
+        } finally {
+            heicTemp?.delete()
+        }
     }
 
     fun detectDownloaderTools(): DesktopDownloaderAvailability = mediaDownloader.detectTools()
