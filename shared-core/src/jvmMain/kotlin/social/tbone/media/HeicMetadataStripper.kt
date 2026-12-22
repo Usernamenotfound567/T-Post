@@ -5,36 +5,72 @@ import java.io.ByteArrayOutputStream
 /**
  * Privacy-first HEIC/HEIF (ISO-BMFF) metadata stripper.
  *
- * HEIC files carry EXIF/XMP/IPTC blocks and Apple-private metadata (the
+ * HEIC files carry EXIF/XMP/IPTC/C2PA blocks and Apple-private metadata (the
  * `sefd` box: capture timestamps, camera mode info, carrier codes) next to the
  * image data. Re-encoding to JPEG would drop that metadata but change the
  * format; this stripper instead surgically removes the metadata items from the
  * ISO-BMFF structure and keeps every image byte (tiles, grid, thumbnails)
  * untouched, so the result is still a valid HEIC.
  *
- * What is removed:
- *  - items whose `infe` item_type is a metadata type (Exif, mime, guid, text,
- *    uri, xml) or whose content_type is not image/video/audio;
+ * The classification is allow-list, not block-list, on both axes that matter:
+ *  - an `infe` item is kept only when its item_type is a known coded- or
+ *    derived-image type ([KNOWN_IMAGE_ITEM_TYPES]) *and* its content_type (when
+ *    present) starts with image/video/audio — everything else (Exif, mime/XMP,
+ *    `jumb` C2PA manifests, and any current or future item type this list
+ *    doesn't know about) is removed;
+ *  - inside `meta`, only the boxes this stripper actually understands and
+ *    rewrites or explicitly passes through are allowed
+ *    ([REWRITTEN_META_CHILDREN], [PASSTHROUGH_META_CHILDREN]); `free`/`skip`
+ *    padding is dropped outright ([DROPPED_META_CHILDREN]); anything else —
+ *    `udta`, `grpl`, a vendor box, or any box a future encoder invents — fails
+ *    the whole strip rather than being copied through unexamined. A metadata
+ *    carrier that isn't wrapped in a recognized `infe` item (which is exactly
+ *    how some encoders place vendor/location boxes) would otherwise sail
+ *    through untouched.
  *  - the Apple-private top-level `sefd` box and every other top-level box that
- *    is not ftyp/mdat/meta;
- *  - `iref` references whose source or target is a removed item;
+ *    is not ftyp/mdat/meta is dropped the same way;
+ *  - `iref` references whose source or target is a removed item are dropped;
  *  - the bytes of removed extents — `mdat` and `idat` are compacted.
  *
- * What is kept: `ftyp`, all image property boxes (`ipco`), grid/codec items and
- * the `meta` structure rewritten so that iinf/iloc/ipma/iref only reference
- * kept items.
+ * Before returning, the rewritten bytes are re-parsed and re-checked
+ * ([verifyStripped]) so a bug in the write path that let a metadata item or an
+ * unrecognized box slip into the output fails the upload instead of shipping it.
  *
  * [stripMetadata] returns null when the file cannot be parsed or stripped
- * safely. Callers must treat null as a hard failure and never upload the
- * original bytes.
+ * safely, or when the result doesn't pass its own post-strip check. Callers
+ * must treat null as a hard failure and never upload the original bytes.
  */
 object HeicMetadataStripper {
 
-    /** `infe` item types that are pure metadata payloads. */
-    private val METADATA_ITEM_TYPES = setOf("exif", "mime", "guid", "text", "uri", "xml")
+    /**
+     * `infe` item types that are coded or derived *image* data — the only
+     * things this stripper keeps. Everything else (metadata item types like
+     * `Exif`, `mime` (XMP), `jumb` (C2PA/JUMBF manifests), `guid`, `text`,
+     * `uri`, `xml`, and any item type not on this list at all) is removed.
+     * Keeping this as an allow-list means an item type nobody has written a
+     * rule for yet still gets stripped, instead of defaulting to "keep".
+     */
+    private val KNOWN_IMAGE_ITEM_TYPES = setOf(
+        "hvc1", "hvc2", "lhv1", "hvt1", // HEVC coded image / tile
+        "av01", "avc1", "avc3", // AVIF / AVC coded image
+        "grid", "iovl", "iden", // derived image: grid, overlay, identity
+        "jpeg", "unci", // legacy JPEG item, uncompressed image item
+    )
 
     /** content_type prefixes that qualify as real media (everything else goes). */
     private val MEDIA_CONTENT_PREFIXES = listOf("image/", "video/", "audio/")
+
+    /**
+     * `meta` children this stripper understands. [REWRITTEN_META_CHILDREN] are
+     * parsed and rebuilt; [PASSTHROUGH_META_CHILDREN] carry no per-upload data
+     * (handler type, data-reference declarations) and are kept byte-for-byte;
+     * [DROPPED_META_CHILDREN] are no-op padding and are simply omitted. A
+     * `meta` child of any other type — including a vendor metadata box placed
+     * directly under `meta` instead of as an `infe` item — fails the strip.
+     */
+    private val REWRITTEN_META_CHILDREN = setOf("iinf", "iprp", "iloc", "iref", "idat")
+    private val PASSTHROUGH_META_CHILDREN = setOf("hdlr", "dinf", "pitm")
+    private val DROPPED_META_CHILDREN = setOf("free", "skip")
 
     fun isHeic(mime: String?, fileName: String?): Boolean {
         val normalizedMime = mime?.trim()?.substringBefore(';')?.trim()?.lowercase()
@@ -171,6 +207,19 @@ object HeicMetadataStripper {
         val iloc = metaChildren.firstOrNull { it.type == "iloc" } ?: return null
         val pitm = metaChildren.firstOrNull { it.type == "pitm" }
         val idat = metaChildren.firstOrNull { it.type == "idat" }
+        // Fail closed on any `meta` child this stripper doesn't specifically
+        // understand — e.g. a vendor `udta`/location box sitting directly
+        // under `meta` rather than wrapped in an `infe` item. Silently passing
+        // an unrecognized box through would be exactly the kind of leak this
+        // class exists to prevent.
+        metaChildren.forEach { child ->
+            if (child.type !in REWRITTEN_META_CHILDREN &&
+                child.type !in PASSTHROUGH_META_CHILDREN &&
+                child.type !in DROPPED_META_CHILDREN
+            ) {
+                return null
+            }
+        }
 
         val mdatPayloadStart = mdat?.let { it.start + 8L } ?: -1L
         val mdatPayloadEnd = mdat?.let { it.end.toLong() } ?: -1L
@@ -245,7 +294,9 @@ object HeicMetadataStripper {
                 "iloc" -> childBytes += writeIloc(data, child, parsedIloc, removedIds, mdatRemap, idatRemap)
                 "iref" -> writeIref(data, child, removedIds)?.let { childBytes += it }
                 "idat" -> idatOut?.let { childBytes += it }
-                else -> childBytes += data.copyOfRange(child.start, child.end)
+                in PASSTHROUGH_META_CHILDREN -> childBytes += data.copyOfRange(child.start, child.end)
+                in DROPPED_META_CHILDREN -> Unit // padding, carries no information — omit it
+                else -> return null // guarded above; unreachable, but never emit the unknown box
             }
         }
 
@@ -259,7 +310,41 @@ object HeicMetadataStripper {
         out.write(data, ftyp.start, ftyp.size)
         mdatOut?.let { out.write(it) }
         out.write(metaOut.toByteArray())
-        return out.toByteArray()
+        val result = out.toByteArray()
+
+        // Re-parse the bytes we are about to return and confirm, independently
+        // of whatever logic built them, that no metadata item and no
+        // unrecognized `meta` box survived. A bug in the write path above
+        // fails the upload here instead of shipping a file that looks right.
+        if (!verifyStripped(result)) return null
+        return result
+    }
+
+    /**
+     * Re-parses [result] with the same reader used on the input and checks
+     * that every surviving `infe` item is a known image item type and that
+     * every `meta` child is one this stripper understands. Returns false on
+     * anything unexpected, including a parse failure of our own output.
+     */
+    private fun verifyStripped(result: ByteArray): Boolean = try {
+        val top = parseBoxes(result, 0, result.size)
+        val ftyp = top.firstOrNull { it.type == "ftyp" }
+        val meta = top.firstOrNull { it.type == "meta" }
+        if (ftyp == null || meta == null) {
+            false
+        } else if (top.any { it.type !in setOf("ftyp", "mdat", "meta") }) {
+            false
+        } else {
+            val metaChildren = parseBoxes(result, meta.start + 12, meta.end)
+            val knownChild = metaChildren.all {
+                it.type in REWRITTEN_META_CHILDREN || it.type in PASSTHROUGH_META_CHILDREN
+            }
+            val iinf = metaChildren.firstOrNull { it.type == "iinf" }
+            val itemsClean = iinf != null && parseIinf(result, iinf)?.none { it.isMetadata } == true
+            knownChild && itemsClean
+        }
+    } catch (_: Exception) {
+        false
     }
 
     // ── iinf / infe ───────────────────────────────────────────────────────────
@@ -318,7 +403,13 @@ object HeicMetadataStripper {
                 }
             }
         }
-        val isMetadata = itemType.lowercase() in METADATA_ITEM_TYPES ||
+        // Allow-list: an item survives only if its type is a known image/derived-
+        // image type AND (when a content_type is actually present) that
+        // content_type says image/video/audio. Anything not on the allow-list —
+        // a known metadata type, or a type this stripper has simply never heard
+        // of — is removed. See the class doc for why this is inverted from a
+        // metadata block-list.
+        val isMetadata = itemType.lowercase() !in KNOWN_IMAGE_ITEM_TYPES ||
             (contentType.isNotBlank() &&
                 MEDIA_CONTENT_PREFIXES.none { contentType.lowercase().startsWith(it) })
         return ItemInfo(id, itemType, contentType, box, isMetadata)

@@ -113,6 +113,46 @@ class HeicMetadataStripperTest {
         assertNull(HeicMetadataStripper.stripMetadata(source))
     }
 
+    @Test
+    fun stripsJumbC2paManifestItem() {
+        // A C2PA/JUMBF content-credentials manifest is carried as an `infe`
+        // item of type "jumb" — not Exif, not mime, but still metadata
+        // (device/provenance info) that must not survive.
+        val source = buildSyntheticHeic(metadataItemType = "jumb")
+        val stripped = HeicMetadataStripper.stripMetadata(source)
+        assertNotNull("stripper must still succeed", stripped)
+        requireNotNull(stripped)
+        val meta = boxes(stripped, 0, stripped.size).first { it.type == "meta" }
+        val iinf = boxes(stripped, meta.off + 12, meta.off + meta.size).first { it.type == "iinf" }
+        assertEquals(listOf(1, 2, 4), infeEntries(stripped, iinf).map { it.first })
+    }
+
+    @Test
+    fun failsWhenMetaHasAnUnrecognizedChildBox() {
+        // A vendor/location box (e.g. `udta`) placed directly under `meta`,
+        // outside the `infe` item model entirely. This stripper only
+        // understands specific `meta` children, so it must refuse rather than
+        // copy an unexamined box through — that box could be carrying GPS
+        // coordinates in free-form text for all the parser knows.
+        val source = buildSyntheticHeic(
+            extraMetaChild = box("udta", "GPS:37.422,-122.084".toByteArray()),
+        )
+        assertNull(HeicMetadataStripper.stripMetadata(source))
+    }
+
+    @Test
+    fun dropsHarmlessFreeAndSkipPadding() {
+        val source = buildSyntheticHeic(
+            extraMetaChild = box("free", ByteArray(16)),
+        )
+        val stripped = HeicMetadataStripper.stripMetadata(source)
+        assertNotNull(stripped)
+        requireNotNull(stripped)
+        val meta = boxes(stripped, 0, stripped.size).first { it.type == "meta" }
+        val children = boxes(stripped, meta.off + 12, meta.off + meta.size)
+        assertFalse("free box must not survive", children.any { it.type == "free" })
+    }
+
     // ── synthetic HEIC builder (mirrors iPhone layout) ───────────────────────
 
     private val TILE_A = "AAAAAAAAAA".toByteArray() // 10 bytes
@@ -120,17 +160,22 @@ class HeicMetadataStripperTest {
     private val EXIF_PAYLOAD = "EXIFSECRETGPSTRAILER!!".toByteArray() // 22 bytes
     private val IDAT_PAYLOAD = byteArrayOf(0, 0, 0, 1, 0, 0, 0, 1) // grid dims
 
-    private fun buildSyntheticHeic(pitmId: Int = 2, corruptExtent: Boolean = false): ByteArray {
+    private fun buildSyntheticHeic(
+        pitmId: Int = 2,
+        corruptExtent: Boolean = false,
+        metadataItemType: String = "Exif",
+        extraMetaChild: ByteArray? = null,
+    ): ByteArray {
         val ftyp = box("ftyp", "heic".bytes() + intBytes(0) + "mif1".bytes() + "heic".bytes())
         // mdat payload: tileA, exif, tileB
         val mdatPayload = TILE_A + EXIF_PAYLOAD + TILE_B
         val mdat = box("mdat", mdatPayload)
         val mdatPayloadStart = ftyp.size + 8 // mdat is the 2nd box; its payload starts 8 bytes in
 
-        // iinf with four items: tile, grid, Exif, thumbnail-tile.
+        // iinf with four items: tile, grid, a metadata item (Exif/jumb/…), thumbnail-tile.
         val infe1 = infe(1, "hvc1")
         val infe2 = infe(2, "grid")
-        val infe3 = infe(3, "Exif")
+        val infe3 = infe(3, metadataItemType)
         val infe4 = infe(4, "hvc1")
         val iinf = fullBox("iinf", 0, 0, u16Bytes(4) + infe1 + infe2 + infe3 + infe4)
         val pitm = fullBox("pitm", 0, 0, u16Bytes(pitmId))
@@ -163,7 +208,7 @@ class HeicMetadataStripperTest {
 
         val meta = fullBox(
             "meta", 0, 0,
-            hdlr + iinf + pitm + iprp + iloc + idat + iref,
+            hdlr + iinf + pitm + iprp + iloc + idat + iref + (extraMetaChild ?: ByteArray(0)),
         )
         val sefd = box("sefd", "SECRETCAPTURETIME=1705858027962".bytes() + byteArrayOf(0))
         return ftyp + mdat + meta + sefd
