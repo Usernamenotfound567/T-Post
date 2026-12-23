@@ -24,6 +24,8 @@ import social.tbone.media.HeicMetadataStripper
 import social.tbone.media.LinkedMediaDownloadRequest
 import social.tbone.media.LinkedMediaDownloadStage
 import social.tbone.media.LinkedMediaInfo
+import social.tbone.media.LinkedMediaType
+import social.tbone.media.LinkedVideoQuality
 import social.tbone.media.blossom.BlossomAuth
 import social.tbone.media.blossom.BlossomClient
 import social.tbone.media.blossom.BlossomServerPool
@@ -35,11 +37,17 @@ import social.tbone.nostr.Nip19
 import social.tbone.nostr.Nip88
 import social.tbone.nostr.UnsignedEvent
 import social.tbone.nostr.hexToBytes
+import social.tbone.logging.TLog
 import social.tbone.nostr.relay.RelayPool
 import social.tbone.platform.TorProxyEndpoint
 import social.tbone.security.PinHasher
 import java.io.File
 import java.util.UUID
+
+/** Extensions treated as videos for the local pick-file → transcode → upload flow. */
+private val LocalVideoExts = setOf(
+    "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "mts", "flv", "wmv", "mpg", "mpeg", "3gp",
+)
 
 data class BridgeSyncSummary(
     val bridgeId: String,
@@ -86,6 +94,9 @@ class DesktopTPostEngine(
     val vault: DesktopKeyVault
     val store: DesktopStateStore
     val mediaDownloader: DesktopMediaDownloader
+
+    /** Run-2 two-pass transcoder applied to downloaded videos before upload. */
+    private val videoTranscoder = DesktopMediaTranscoder()
 
     init {
         storagePaths.ensureDirectories()
@@ -465,6 +476,11 @@ class DesktopTPostEngine(
         folderId: String? = null,
         onStage: (LinkedMediaDownloadStage) -> Unit = {},
     ): DesktopBlossomBlob = withContext(Dispatchers.IO) {
+        TLog.i(
+            "engine: downloadLinkedMediaAndUpload start url=%s mediaType=%s videoQuality=%s audioQuality=%s server=%s folderId=%s",
+            request.url, request.mediaType, request.videoQuality.label, request.audioQuality.label,
+            request.targetBlossomServer, folderId ?: "-",
+        )
         val state = store.read()
         val proxyUrl = activeProxyUrlForDownloader(state)
         val http = relayPublisher.buildClient(
@@ -478,14 +494,24 @@ class DesktopTPostEngine(
             proxyUrl = proxyUrl,
             onStage = onStage,
         )
+        TLog.i(
+            "engine: download done file=%s (%d bytes, ext=%s, mime=%s, display=%s) workDir=%s",
+            downloaded.file.path, downloaded.file.length(), downloaded.extension, downloaded.mime,
+            downloaded.displayName, downloaded.workDir.path,
+        )
         try {
+            // Run-2 two-pass transcode (720p, tier bitrates, metadata stripped)
+            // for videos; any failure falls back to the original download.
+            val uploadFile = transcodeDownloadedVideo(request, downloaded, onStage)
+            TLog.i("engine: uploading %s (%d bytes) to %s", uploadFile.path, uploadFile.length(), request.targetBlossomServer)
             onStage(
                 LinkedMediaDownloadStage.UploadingToBlossom(
                     filename = downloaded.displayName,
                     server = request.targetBlossomServer,
                 ),
             )
-            val blob = uploadFileToBlossom(downloaded.file, request.targetBlossomServer, folderId = folderId)
+            val blob = uploadFileToBlossom(uploadFile, request.targetBlossomServer, folderId = folderId)
+            TLog.i("engine: upload done blob=%s filename=%s server=%s", blob.url, blob.filename, blob.server)
             onStage(
                 LinkedMediaDownloadStage.Done(
                     blossomUrl = blob.url,
@@ -494,8 +520,142 @@ class DesktopTPostEngine(
                 ),
             )
             blob
+        } catch (t: Throwable) {
+            TLog.e(t, "engine: downloadLinkedMediaAndUpload failed")
+            throw t
         } finally {
-            runCatching { downloaded.workDir.deleteRecursively() }
+            val cleaned = runCatching { downloaded.workDir.deleteRecursively() }
+            if (cleaned.isFailure) {
+                TLog.w("engine: workDir cleanup failed for %s: %s", downloaded.workDir.path, cleaned.exceptionOrNull()?.message)
+            }
+        }
+    }
+
+    /**
+     * Two-pass run-2 transcode of a downloaded video into the chosen tier
+     * (720p max, no upscaling, tier video/audio bitrates, metadata + chapters
+     * stripped, faststart). The result replaces the downloaded file in the
+     * work dir under the same name when possible, so the display name and
+     * Blossom filename stay stable. Any failure (no ffmpeg, encoder errors,
+     * timeout) returns the original download unchanged.
+     */
+    private fun transcodeDownloadedVideo(
+        request: LinkedMediaDownloadRequest,
+        downloaded: DesktopDownloadedFile,
+        onStage: (LinkedMediaDownloadStage) -> Unit = {},
+    ): File {
+        TLog.i(
+            "engine: transcode check mediaType=%s file=%s (%d bytes) quality=%s",
+            request.mediaType, downloaded.file.path, downloaded.file.length(), request.videoQuality.label,
+        )
+        if (request.mediaType != LinkedMediaType.VIDEO) {
+            TLog.i("engine: mediaType=%s — not VIDEO, uploading original download %s unchanged", request.mediaType, downloaded.file.name)
+            return downloaded.file
+        }
+        if (!videoTranscoder.isFfmpegAvailable()) {
+            TLog.w("linked-video: no ffmpeg with libx264 found; uploading original download %s", downloaded.file.name)
+            onStage(LinkedMediaDownloadStage.Downloading(100f, -1L, "Transcode skipped: no ffmpeg with libx264 — uploading original"))
+            return downloaded.file
+        }
+        // Distinct temp name: a ".mp4" twin of the input would collide with the
+        // source file when yt-dlp already delivered an MP4 (ffmpeg refuses
+        // input == output), which silently disabled the transcode.
+        onStage(LinkedMediaDownloadStage.Downloading(100f, -1L, "Transcoding video (${request.videoQuality.label}) — two-pass 720p…"))
+        val target = File(downloaded.workDir, "${downloaded.file.nameWithoutExtension}.run2.mp4")
+        val ok = try {
+            videoTranscoder.transcodeTwoPass(downloaded.file, target, request.videoQuality, downloaded.workDir)
+        } catch (t: Throwable) {
+            TLog.e(t, "engine: transcode threw for %s", downloaded.file.path)
+            false
+        }
+        if (!ok || !target.exists() || target.length() == 0L) {
+            target.delete()
+            TLog.w("linked-video: two-pass transcode failed for %s; uploading original", downloaded.file.name)
+            onStage(LinkedMediaDownloadStage.Downloading(100f, -1L, "Transcode failed — uploading original download"))
+            return downloaded.file
+        }
+        // Keep the original name only when the extension still matches the
+        // MP4 payload; otherwise upload the transcoded file under its own name
+        // so Blossom content-type validation sees matching bytes/extension.
+        TLog.i("engine: transcode ok: %s (%d bytes)", target.path, target.length())
+        if (downloaded.file.extension.equals("mp4", ignoreCase = true) &&
+            downloaded.file.delete() &&
+            target.renameTo(downloaded.file)
+        ) {
+            TLog.i("engine: renamed transcoded file onto original name %s", downloaded.file.path)
+            return downloaded.file
+        }
+        TLog.i("engine: uploading transcoded file under its own name %s", target.path)
+        return target
+    }
+
+    /**
+     * Local-file flow: the user picks a local file, videos are run-2 two-pass
+     * transcoded (720p max, tier bitrates, metadata stripped) and the
+     * TRANSCODED file is uploaded to Blossom. Any transcode failure falls back
+     * to the original file; non-video files upload as-is. The picked file is
+     * never modified in place — transcoding happens in a temp work dir.
+     */
+    suspend fun transcodeAndUploadFile(
+        file: File,
+        quality: LinkedVideoQuality,
+        preferredServer: String? = null,
+        folderId: String? = null,
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
+        onStage: (String) -> Unit = {},
+    ): DesktopBlossomBlob = withContext(Dispatchers.IO) {
+        TLog.i(
+            "engine: transcodeAndUploadFile start file=%s (%d bytes) quality=%s preset=%s videoKbps=%d server=%s folderId=%s",
+            file.path, file.length(), quality.label, quality.preset, quality.videoKbps,
+            preferredServer ?: "-", folderId ?: "-",
+        )
+        require(file.exists() && file.isFile) { "File not found: ${file.path}" }
+        val ext = file.extension.lowercase()
+        val workDir = File(System.getProperty("java.io.tmpdir"), "tpost-transcode-${UUID.randomUUID()}")
+        var uploadFile = file
+        try {
+            if (ext in LocalVideoExts) {
+                onStage("Transcoding video (${quality.label}) — two-pass 720p…")
+                if (!videoTranscoder.isFfmpegAvailable()) {
+                    TLog.w("engine: no ffmpeg with libx264 found; uploading original %s", file.name)
+                    onStage("Transcode skipped: no ffmpeg with libx264 — uploading original")
+                } else {
+                    workDir.mkdirs()
+                    val target = File(workDir, "${file.nameWithoutExtension}.run2.mp4")
+                    val ok = try {
+                        videoTranscoder.transcodeTwoPass(file, target, quality, workDir)
+                    } catch (t: Throwable) {
+                        TLog.e(t, "engine: transcode threw for %s", file.path)
+                        false
+                    }
+                    if (ok && target.exists() && target.length() > 0L) {
+                        TLog.i("engine: transcode ok: %s (%d bytes)", target.path, target.length())
+                        // Upload under the original name when it already ends in .mp4,
+                        // otherwise under "<name>.mp4" so the extension matches the payload.
+                        val renamed = if (ext == "mp4") File(workDir, file.name) else File(workDir, "${file.nameWithoutExtension}.mp4")
+                        uploadFile = if (target.renameTo(renamed)) renamed else target
+                        TLog.i("engine: uploading transcoded file %s", uploadFile.path)
+                    } else {
+                        target.delete()
+                        TLog.w("engine: two-pass transcode failed for %s; uploading original", file.name)
+                        onStage("Transcode failed — uploading original")
+                    }
+                }
+            } else {
+                TLog.i("engine: ext=%s — not a video, uploading original %s unchanged", ext, file.name)
+            }
+            TLog.i("engine: uploading %s (%d bytes) to %s", uploadFile.path, uploadFile.length(), preferredServer ?: "pool-default")
+            val blob = uploadFileToBlossom(uploadFile, preferredServer, folderId = folderId, onProgress = onProgress)
+            TLog.i("engine: upload done blob=%s filename=%s server=%s", blob.url, blob.filename, blob.server)
+            blob
+        } catch (t: Throwable) {
+            TLog.e(t, "engine: transcodeAndUploadFile failed")
+            throw t
+        } finally {
+            val cleaned = runCatching { workDir.deleteRecursively() }
+            if (cleaned.isFailure) {
+                TLog.w("engine: workDir cleanup failed for %s: %s", workDir.path, cleaned.exceptionOrNull()?.message)
+            }
         }
     }
 

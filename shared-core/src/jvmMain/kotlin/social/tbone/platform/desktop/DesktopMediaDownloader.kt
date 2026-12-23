@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import social.tbone.logging.TLog
 import social.tbone.media.LinkedMediaCommandBuilder
 import social.tbone.media.LinkedMediaDownloadRequest
 import social.tbone.media.LinkedMediaDownloadStage
@@ -59,7 +60,11 @@ class DesktopMediaDownloader(
 
     fun detectTools(): DesktopDownloaderAvailability {
         val ytDlp = findExecutable(System.getenv("TPOST_YTDLP_BIN"), "yt-dlp", "yt-dlp_linux")
-        val ffmpeg = findExecutable(System.getenv("TPOST_FFMPEG_BIN"), "ffmpeg")
+        // Resolution order: explicit override, then "ffmpeg from yt-dlp" (next to
+        // the installed yt-dlp), then any local ffmpeg on PATH.
+        val ffmpeg = System.getenv("TPOST_FFMPEG_BIN")?.takeIf { it.isNotBlank() }?.let { findExecutable(it, "ffmpeg") }
+            ?: ytDlp?.let { findAdjacentFfmpeg(it) }
+            ?: findExecutable(null, "ffmpeg")
         val version = ytDlp?.let { bin ->
             runCatching {
                 val p = ProcessBuilder(bin, "--version").redirectErrorStream(true).start()
@@ -67,8 +72,27 @@ class DesktopMediaDownloader(
                 if (p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0) out else null
             }.getOrNull()
         }
+        // Codec verification: distro "ffmpeg-free" builds lack libx264; check
+        // whichever binary we picked so the log/banner can say so up front.
+        val hasLibx264 = ffmpeg?.let(::ffmpegHasLibx264)
+        if (ffmpeg != null && hasLibx264 == false) {
+            TLog.w("downloader: ffmpeg %s lacks libx264 (ffmpeg-free build?); downloads work, but transcoding needs a libx264-capable build", ffmpeg)
+        }
+        TLog.i("downloader: tools detected yt-dlp=%s ffmpeg=%s ffmpegLibx264=%s version=%s", ytDlp, ffmpeg, hasLibx264, version)
         return DesktopDownloaderAvailability(ytDlpPath = ytDlp, ffmpegPath = ffmpeg, ytDlpVersion = version)
     }
+
+    /** ffmpeg sitting next to the installed yt-dlp (pipx/venv layouts), if present. */
+    private fun findAdjacentFfmpeg(ytDlp: String): String? {
+        val f = File(File(ytDlp).parentFile, "ffmpeg")
+        return if (f.isFile && f.canExecute()) f.absolutePath else null
+    }
+
+    private fun ffmpegHasLibx264(binary: String): Boolean = runCatching {
+        val p = ProcessBuilder(binary, "-hide_banner", "-encoders").redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        p.waitFor(10, TimeUnit.SECONDS) && p.exitValue() == 0 && out.contains("libx264")
+    }.getOrDefault(false)
 
     suspend fun probe(
         rawUrl: String,
@@ -135,10 +159,13 @@ class DesktopMediaDownloader(
             ?: throw IllegalArgumentException("Enter a valid http(s) media URL")
         val normalizedReq = request.copy(url = cleanUrl)
 
+        TLog.i("downloader: download start url=%s mediaType=%s videoQuality=%s audioQuality=%s", cleanUrl, request.mediaType, request.videoQuality.label, request.audioQuality.label)
         val workDir = File(File(cacheRootDir, "linked-downloads"), UUID.randomUUID().toString()).apply { mkdirs() }
         val tools = detectTools()
+        TLog.i("downloader: workDir=%s yt-dlp=%s ffmpeg=%s", workDir.path, tools.ytDlpPath, tools.ffmpegPath)
 
         if (!tools.hasYtDlp) {
+            TLog.w("downloader: no yt-dlp found; direct-media fallback=%s", isDirectMediaUrl(cleanUrl))
             if (isDirectMediaUrl(cleanUrl)) {
                 return@withContext downloadDirectHttp(cleanUrl, normalizedReq, workDir, httpClient, onStage)
             }
@@ -180,6 +207,7 @@ class DesktopMediaDownloader(
             throw IllegalStateException("Download timed out")
         }
         if (proc.exitValue() != 0) {
+            TLog.w("downloader: yt-dlp exited %d; last line: %s", proc.exitValue(), lastLine)
             workDir.deleteRecursively()
             throw IllegalStateException(lastLine.ifBlank { "yt-dlp exited with status ${proc.exitValue()}" })
         }
@@ -192,6 +220,7 @@ class DesktopMediaDownloader(
                 throw IllegalStateException("yt-dlp finished but produced no output file")
             }
 
+        TLog.i("downloader: yt-dlp finished; selected output=%s (%d bytes)", outputFile.path, outputFile.length())
         val ext = outputFile.extension.lowercase()
         val mime = LinkedMediaCommandBuilder.mimeForDownloadedFile(outputFile.name, normalizedReq)
         DesktopDownloadedFile(
@@ -239,6 +268,7 @@ class DesktopMediaDownloader(
                     }
                 }
             }
+            TLog.i("downloader: direct HTTP done out=%s (%d bytes) content-type=%s", out.path, out.length(), resp.header("Content-Type"))
             val headerMime = resp.header("Content-Type")?.substringBefore(';')?.trim()
             val mime = headerMime?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
                 ?: LinkedMediaCommandBuilder.mimeForDownloadedFile(out.name, request)

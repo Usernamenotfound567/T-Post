@@ -11,6 +11,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.media3.common.Format
+import com.yausername.ffmpeg.FFmpeg
 import androidx.media3.common.MediaItem
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Codec
@@ -30,6 +31,7 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -163,6 +165,7 @@ object MediaProcessor {
         context: Context,
         uri: Uri,
         compress: Boolean = true,
+        quality: VideoUploadQuality? = null,
     ): PreparedMedia? {
         val (sourceMime, sourceExtension, sourceSize) = withContext(Dispatchers.IO) {
             val (mime, extension) = videoSourceType(context, uri)
@@ -177,6 +180,28 @@ object MediaProcessor {
             copyVideoToCache(context, uri, sourceExtension) ?: return null
         } else null
         val sourceUri = sourceCopy?.let { Uri.fromFile(it) } ?: uri
+
+        // User-chosen quality: two-pass 720p transcode with the bundled yt-dlp
+        // FFmpeg library (full build with libx264). Any failure falls through
+        // to the existing Media3/original pipeline so uploads never break.
+        if (quality != null) {
+            val ffmpegSource = sourceCopy
+                ?: if (uri.scheme == "file") {
+                    uri.path?.let(::File)?.takeIf { it.exists() }
+                } else {
+                    copyVideoToCache(context, uri, sourceExtension)
+                }
+            if (ffmpegSource != null) {
+                val transcoded = transcodeVideoWithBundledFfmpeg(context, ffmpegSource, quality)
+                if (transcoded != null && transcoded.length() > 0L &&
+                    VideoUploadPolicy.isWithinCeiling(transcoded.length())
+                ) {
+                    sourceCopy?.delete()
+                    return PreparedMedia(transcoded, VIDEO_MIME, VIDEO_EXT)
+                }
+                transcoded?.delete()
+            }
+        }
 
         if (!compress) {
             val original = sourceCopy ?: copyVideoToCache(context, uri, sourceExtension) ?: return null
@@ -531,6 +556,90 @@ object MediaProcessor {
             runCatching { retriever.release() }
         }
     }.getOrDefault(0)
+
+    /**
+     * Two-pass 720p transcode with the FFmpeg binary bundled inside the
+     * yt-dlp Android library. `FFmpeg.init(context)` extracts a full FFmpeg
+     * build (including libx264) under
+     * `noBackupFilesDir/youtubedl-android/packages/ffmpeg/usr/lib`; the actual
+     * executable is `nativeLibraryDir/libffmpeg.so`, launched with that lib
+     * directory on `LD_LIBRARY_PATH` (same arrangement the yt-dlp wrapper uses).
+     *
+     * Both passes share one passlogfile and pass 1 encodes audio too, so the
+     * encoder stats match between passes. Metadata and chapters are stripped
+     * and the result is faststart-ready. Returns null on any failure — callers
+     * fall back to the original bytes.
+     */
+    private suspend fun transcodeVideoWithBundledFfmpeg(
+        context: Context,
+        source: File,
+        quality: VideoUploadQuality,
+    ): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            FFmpeg.getInstance().init(context)
+            val binary = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+            if (!binary.exists()) return@runCatching null
+            val libDir = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
+            if (!libDir.isDirectory) return@runCatching null
+
+            val passLog = File(context.cacheDir, "tbone_ff2pass_${System.currentTimeMillis()}")
+            val out = File(context.cacheDir, "tbone_video_${quality.id}_${System.currentTimeMillis()}.$VIDEO_EXT")
+            // min() keeps sources below 720p from being upscaled; floor() keeps
+            // the height even for libx264; the comma inside min() must be
+            // backslash-escaped or libavfilter's graph parser splits the filter.
+            val scale = "scale=-2:floor(min(${VideoUploadQuality.TARGET_HEIGHT}\\,ih)/2)*2"
+            val common = listOf(
+                binary.absolutePath, "-hide_banner", "-y", "-i", source.absolutePath,
+                "-vf", scale,
+                "-c:v", "libx264", "-preset", quality.preset,
+                "-b:v", "${quality.videoKbps}k",
+                "-passlogfile", passLog.absolutePath,
+                "-c:a", "aac", "-b:a", "${quality.audioKbps}k",
+            )
+            // Pass 1: analysis only (null muxer), audio included so pass 2 stats match.
+            val pass1 = common + listOf("-pass", "1", "-f", "null", "/dev/null")
+            if (!runFfmpegProcess(context, libDir, pass1)) return@runCatching null
+            // Pass 2: real encode; strip metadata/chapters, faststart.
+            val pass2 = common + listOf(
+                "-pass", "2",
+                "-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",
+                out.absolutePath,
+            )
+            if (!runFfmpegProcess(context, libDir, pass2)) {
+                out.delete()
+                return@runCatching null
+            }
+            passLog.parentFile?.listFiles()
+                ?.filter { it.name.startsWith(passLog.name) }
+                ?.forEach { it.delete() }
+            out.takeIf { it.exists() && it.length() > 0L }
+        }.onFailure { Timber.w(it, "bundled ffmpeg transcode failed; falling back to original video") }
+            .getOrNull()
+    }
+
+    /**
+     * Runs one ffmpeg invocation with the bundled library dir on
+     * LD_LIBRARY_PATH, draining merged stdout/stderr until EOF (otherwise the
+     * progress output fills the pipe buffer and the process deadlocks).
+     */
+    private fun runFfmpegProcess(context: Context, libDir: File, args: List<String>): Boolean {
+        val process = ProcessBuilder(args)
+            .apply {
+                environment()["LD_LIBRARY_PATH"] = libDir.absolutePath
+                environment()["TMPDIR"] = context.cacheDir.absolutePath
+                redirectErrorStream(true)
+            }
+            .start()
+        val buffer = ByteArray(8 * 1024)
+        process.inputStream.use { input ->
+            while (input.read(buffer) >= 0) { /* drain */ }
+        }
+        if (!process.waitFor(30, TimeUnit.MINUTES)) {
+            process.destroy()
+            return false
+        }
+        return process.exitValue() == 0
+    }
 
     private suspend fun transcodeVideo(
         context: Context,
