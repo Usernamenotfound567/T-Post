@@ -61,6 +61,11 @@ offline library, assume it is banned until proven otherwise in the PR.
 
 - Nostr account records and profile cache (DataStore / Room/SQLite), DataStore
   preferences, log file (`filesDir/logs/`).
+- Desktop keeps an activity log (`<data dir>/tpost.log` — downloads, uploads,
+  transcode/ffmpeg runs) for diagnosing problems without a terminal attached.
+  It can contain URLs and file paths, so it is AES-256-GCM encrypted at rest
+  with its own per-install key (`<data dir>/log.key`, `0600`, independent of
+  the key-vault passphrase) — never written in plain text.
 - The stealth decoy vault (notes, checklists, folders) is encrypted on-device
   with AES-256-GCM under an Android Keystore key. While the Notepad front is
   enabled, only the decoy vault is composed — the real app is never drawn.

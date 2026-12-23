@@ -55,6 +55,12 @@ copies other people already saved are unaffected.
      `cacheDir/blossom-staging`, uploaded verbatim with the real MIME type
      (falling back to an extension lookup, then `application/octet-stream`).
      A HEIC picked here is stripped the same way before upload.
+   - **Video quality (High/Mid/Low)** — a picker next to the video upload
+     control runs a two-pass 720p H.264/AAC transcode (metadata and chapters
+     stripped, faststart) using the ffmpeg already bundled for the Linked
+     Media Downloader. The chosen ffmpeg binary is checked for `libx264`
+     support first; if it's missing, or the transcode fails for any reason,
+     the original file uploads unchanged instead of the upload failing.
 
 When an upload finishes the link is copied to the clipboard automatically and a
 banner says so — the point of uploading is having the link in your hand.

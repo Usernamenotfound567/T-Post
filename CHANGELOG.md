@@ -4,6 +4,30 @@ All notable changes to T-Post are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.19] — 2026-12-23
+
+### Added
+- **Video upload quality (High/Mid/Low)** on Android and Desktop: a picker
+  runs a two-pass 720p H.264/AAC transcode (metadata and chapters stripped,
+  faststart) via the ffmpeg already bundled for the Linked Media Downloader.
+  The chosen binary is checked for `libx264` support before use; any failure
+  (no suitable ffmpeg, encoder error, timeout) falls back to uploading the
+  original file unchanged. (PR #5 by Usernamenotfound567.)
+- The Linked Media Downloader now runs every downloaded video through the
+  same two-pass transcode before upload, and its default quality tier moves
+  from "Best (720p max)" to "Mid".
+- Desktop activity log (downloads, uploads, transcode/ffmpeg runs) written to
+  `<data dir>/tpost.log` for diagnosing problems without a terminal attached.
+- Sent Outbox posts keep their local media and stay readable until manually
+  deleted, instead of having their attachments removed right after sending.
+  (PR #6 by Usernamenotfound567.)
+
+### Security
+- The new Desktop activity log can contain download URLs and upload file
+  paths, so it is AES-256-GCM encrypted at rest with its own per-install key
+  (`<data dir>/log.key`), independent of the key-vault passphrase, instead of
+  being written in plain text.
+
 ## [0.8.18] — 2026-12-22
 
 ### Added
