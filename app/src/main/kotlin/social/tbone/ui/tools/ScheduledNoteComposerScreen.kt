@@ -72,6 +72,7 @@ import social.tbone.account.SignerType
 import social.tbone.db.BlossomBlobEntity
 import social.tbone.db.ScheduledNoteEntity
 import social.tbone.media.MediaFormat
+import social.tbone.media.VideoUploadQuality
 import social.tbone.nostr.Nip19
 import social.tbone.schedule.ScheduledNoteEventBuilder
 import social.tbone.ui.theme.BonyColors
@@ -111,6 +112,7 @@ fun ScheduledNoteComposerScreen(
     var selectedAccountPubkey by rememberSaveable { mutableStateOf("") }
     var selectedBlossomServer by rememberSaveable { mutableStateOf<String?>(null) }
     var preserveOriginalAudio by rememberSaveable { mutableStateOf(false) }
+    var videoQuality by rememberSaveable { mutableStateOf(VideoUploadQuality.MID) }
 
     var fieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(""))
@@ -194,7 +196,7 @@ fun ScheduledNoteComposerScreen(
     }
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         uris.forEach { uri ->
-            viewModel.uploadAttachment(uri, "video", selectedAccountPubkey, selectedBlossomServer, false) { url ->
+            viewModel.uploadAttachment(uri, "video", selectedAccountPubkey, selectedBlossomServer, false, videoQuality) { url ->
                 appendLine(url)
             }
         }
@@ -691,6 +693,27 @@ fun ScheduledNoteComposerScreen(
                             }
                             .padding(horizontal = 7.dp, vertical = 4.dp),
                     )
+                    // Video quality pickers (apply to the next video picked):
+                    // 720p two-pass transcode via the bundled FFmpeg library.
+                    Text(
+                        text = "video quality",
+                        style = BonyType.caption.copy(color = BonyColors.TextMute),
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                    )
+                    VideoUploadQuality.entries.forEach { quality ->
+                        Text(
+                            text = quality.label,
+                            style = BonyType.caption.copy(
+                                color = if (videoQuality == quality) BonyColors.Accent else BonyColors.TextMute,
+                            ),
+                            modifier = Modifier
+                                .appBorder(1.dp, if (videoQuality == quality) BonyColors.AccentDim else BonyColors.Rule)
+                                .clickable(enabled = work.uploadingKind == null) {
+                                    videoQuality = quality
+                                }
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                        )
+                    }
                     Text(
                         text = "#",
                         style = BonyType.meta.copy(color = BonyColors.TextDim),

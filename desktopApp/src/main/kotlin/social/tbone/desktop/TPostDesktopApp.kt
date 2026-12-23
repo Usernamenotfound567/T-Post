@@ -58,6 +58,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import social.tbone.bridge.BridgeTimestampMode
 import social.tbone.bridge.FacebookBridgeBackupCrypto
+import social.tbone.logging.TLog
 import social.tbone.media.LinkedAudioFormat
 import social.tbone.media.LinkedAudioQuality
 import social.tbone.media.LinkedMediaDownloadRequest
@@ -343,20 +344,33 @@ fun TPostDesktopApp(
                                     }
                                 }
                             },
-                            onUploadFile = { file, preferred ->
-                                statusBanner = "Uploading ${file.name} to Blossom…"
+                            onUploadFile = { file, preferred, quality ->
+                                TLog.i("ui: onUploadFile start file=%s (%d bytes) quality=%s", file.path, file.length(), quality.label)
+                                statusBanner = "Preparing ${file.name}…"
                                 scope.launch {
                                     val startedAtNanos = System.nanoTime()
                                     val progress = UploadProgressTracker()
                                     runCatching {
-                                        engine.uploadFileToBlossom(file, preferred, folderId = currentFolderId) { sent, total ->
-                                            progress.update(sent, total)
-                                            val elapsedSeconds = (System.nanoTime() - startedAtNanos) / 1_000_000_000.0
-                                            val speed = if (elapsedSeconds > 0.0) progress.bytesSent / elapsedSeconds else 0.0
-                                            statusBanner = "Uploading ${file.name} — ${progress.percent}% · ${formatSpeed(speed)}"
-                                        }
-                                    }.onSuccess { blob -> refresh("Uploaded ${blob.filename} → ${blob.server}") }
-                                        .onFailure { err -> refresh("Upload failed: ${err.message}") }
+                                        engine.transcodeAndUploadFile(
+                                            file = file,
+                                            quality = quality,
+                                            preferredServer = preferred,
+                                            folderId = currentFolderId,
+                                            onStage = { statusBanner = it },
+                                            onProgress = { sent, total ->
+                                                progress.update(sent, total)
+                                                val elapsedSeconds = (System.nanoTime() - startedAtNanos) / 1_000_000_000.0
+                                                val speed = if (elapsedSeconds > 0.0) progress.bytesSent / elapsedSeconds else 0.0
+                                                statusBanner = "Uploading ${file.name} — ${progress.percent}% · ${formatSpeed(speed)}"
+                                            },
+                                        )
+                                    }.onSuccess { blob ->
+                                        TLog.i("ui: upload success %s", blob.url)
+                                        refresh("Uploaded ${blob.filename} → ${blob.server}")
+                                    }.onFailure { err ->
+                                        TLog.w("ui: upload failed: %s", err.message)
+                                        refresh("Upload failed: ${err.message}")
+                                    }
                                 }
                             },
                             onAddLink = { url, name ->
@@ -580,7 +594,7 @@ private fun MediaTab(
     onCopyBlobToFolder: (String, String?, String?) -> Unit,
     onProbeLinkedMedia: suspend (String) -> LinkedMediaInfo,
     onDownloadLinkedMedia: (LinkedMediaDownloadRequest, (LinkedMediaDownloadStage) -> Unit) -> Unit,
-    onUploadFile: (File, String?) -> Unit,
+    onUploadFile: (File, String?, LinkedVideoQuality) -> Unit,
     onAddLink: (String, String) -> Unit,
     onSyncList: (String) -> Unit,
     onMirror: (String, String) -> Unit,
@@ -601,11 +615,12 @@ private fun MediaTab(
     var dlMediaType by remember { mutableStateOf(LinkedMediaType.VIDEO) }
     var dlVideoFormat by remember { mutableStateOf(LinkedVideoFormat.MP4) }
     var dlAudioFormat by remember { mutableStateOf(LinkedAudioFormat.MP3) }
-    var dlVideoQuality by remember { mutableStateOf(LinkedVideoQuality.BEST) }
-    var dlAudioQuality by remember { mutableStateOf(LinkedAudioQuality.BEST) }
+    var dlVideoQuality by remember { mutableStateOf(LinkedVideoQuality.MID) }
+    var dlAudioQuality by remember { mutableStateOf(LinkedAudioQuality.MID) }
     var dlInfo by remember { mutableStateOf<LinkedMediaInfo?>(null) }
     var dlStage by remember { mutableStateOf<LinkedMediaDownloadStage>(LinkedMediaDownloadStage.Idle) }
     var dlProbing by remember { mutableStateOf(false) }
+    var uploadQuality by remember { mutableStateOf(LinkedVideoQuality.MID) }
 
     val openFolder = state.mediaFolders.firstOrNull { it.id == currentFolderId }
     val visibleBlobs = state.mediaBlobs.filter { it.folderId == currentFolderId }
@@ -640,7 +655,22 @@ private fun MediaTab(
 
     SectionTitle("BLOSSOM MEDIA UPLOAD & SYNC" + (openFolder?.let { " → FOLDER: ${it.name}" } ?: ""))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Button(onClick = { scope.launch { val chosen = withContext(Dispatchers.IO) { pickLocalFile("Upload File to Blossom") }; if (chosen != null) onUploadFile(chosen, state.defaultBlossomServer) } }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) {
+        Text("Video quality:", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = TextDim)
+        LinkedVideoQuality.entries.forEach { q ->
+            if (uploadQuality == q) Button(onClick = { uploadQuality = q }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text(q.label, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
+            else OutlinedButton(onClick = { uploadQuality = q }) { Text(q.label, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
+        }
+        Button(onClick = {
+            scope.launch {
+                val chosen = withContext(Dispatchers.IO) { pickLocalFile("Upload File to Blossom") }
+                if (chosen != null) {
+                    TLog.i("ui: upload-file chosen %s (%d bytes) quality=%s", chosen.path, chosen.length(), uploadQuality.label)
+                    onUploadFile(chosen, state.defaultBlossomServer, uploadQuality)
+                } else {
+                    TLog.i("ui: upload-file dialog cancelled")
+                }
+            }
+        }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) {
             Text("Upload File…", fontFamily = FontFamily.Monospace)
         }
         OutlinedButton(onClick = { onSyncList(state.defaultBlossomServer) }) {
@@ -670,12 +700,13 @@ private fun MediaTab(
             OutlinedButton(
                 enabled = !dlProbing && !dlStage.isBusy && dlUrl.isNotBlank(),
                 onClick = {
+                    TLog.i("ui: probe clicked url=%s", dlUrl.trim())
                     dlProbing = true
                     dlStage = LinkedMediaDownloadStage.Probing()
                     scope.launch {
                         runCatching { onProbeLinkedMedia(dlUrl) }
-                            .onSuccess { info -> dlInfo = info; dlStage = LinkedMediaDownloadStage.Idle }
-                            .onFailure { err -> dlStage = LinkedMediaDownloadStage.Error(err.message ?: "Probe failed") }
+                            .onSuccess { info -> TLog.i("ui: probe ok title=%s provider=%s", info.title, info.providerName); dlInfo = info; dlStage = LinkedMediaDownloadStage.Idle }
+                            .onFailure { err -> TLog.w("ui: probe failed: %s", err.message); dlStage = LinkedMediaDownloadStage.Error(err.message ?: "Probe failed") }
                         dlProbing = false
                     }
                 },
@@ -735,6 +766,7 @@ private fun MediaTab(
                 enabled = !dlStage.isBusy && dlUrl.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark),
                 onClick = {
+                    TLog.i("ui: download clicked url=%s mediaType=%s videoQuality=%s audioQuality=%s", dlUrl.trim(), dlMediaType, dlVideoQuality.label, dlAudioQuality.label)
                     val req = LinkedMediaDownloadRequest(
                         url = dlUrl.trim(),
                         mediaType = dlMediaType,

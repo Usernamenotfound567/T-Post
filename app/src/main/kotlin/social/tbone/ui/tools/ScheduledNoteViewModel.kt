@@ -18,6 +18,7 @@ import social.tbone.account.AccountRepository
 import social.tbone.db.BlossomBlobEntity
 import social.tbone.db.ScheduledNoteEntity
 import social.tbone.media.BlossomLibrary
+import social.tbone.media.VideoUploadQuality
 import social.tbone.media.blossom.BlossomUploader
 import social.tbone.schedule.ScheduledNoteAlarmScheduler
 import social.tbone.schedule.ScheduledNoteManager
@@ -124,6 +125,7 @@ class ScheduledNoteViewModel @Inject constructor(
         accountPubkey: String,
         preferredServer: String?,
         preserveOriginalAudio: Boolean,
+        videoQuality: VideoUploadQuality? = null,
         onUploaded: (String) -> Unit,
     ) {
         if (_work.value.uploadingKind != null) return
@@ -136,6 +138,7 @@ class ScheduledNoteViewModel @Inject constructor(
                     accountPubkey = accountPubkey,
                     preferredServer = preferredServer,
                     preserveOriginalAudio = preserveOriginalAudio,
+                    videoQuality = videoQuality,
                 )
             }.onSuccess { url ->
                 _work.update { it.copy(uploadingKind = null, message = "Uploaded $kind to Blossom") }

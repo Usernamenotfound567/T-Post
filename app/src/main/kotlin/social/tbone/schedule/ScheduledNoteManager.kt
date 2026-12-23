@@ -23,6 +23,7 @@ import social.tbone.media.FileKinds
 import social.tbone.media.HeicMetadataStripper
 import social.tbone.media.MediaProcessor
 import social.tbone.media.PreparedMedia
+import social.tbone.media.VideoUploadQuality
 import social.tbone.media.blossom.BlossomClient
 import social.tbone.media.blossom.BlossomServerUrl
 import social.tbone.media.blossom.BlossomUploader
@@ -313,6 +314,7 @@ class ScheduledNoteManager @Inject constructor(
         accountPubkey: String,
         preferredServer: String?,
         preserveOriginalAudio: Boolean = false,
+        videoQuality: VideoUploadQuality? = null,
     ): String = withContext(Dispatchers.IO) {
         val signer = signerFactory.forPubkey(accountPubkey)
             ?: signerFactory.forActiveAccount()
@@ -331,6 +333,7 @@ class ScheduledNoteManager @Inject constructor(
                     context,
                     uri,
                     compress = appSettings.blossomCompress.value,
+                    quality = videoQuality,
                 )
                 "audio" -> if (preserveOriginalAudio) {
                     stageArbitraryFile(uri, displayName, fallbackMime = "audio/mpeg")

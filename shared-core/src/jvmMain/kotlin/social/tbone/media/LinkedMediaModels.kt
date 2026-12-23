@@ -55,25 +55,23 @@ enum class LinkedAudioFormat(
 }
 
 /**
- * Target maximum video height (yt-dlp merges best matching audio automatically).
- *
- * **720p is the ceiling for every download.** Higher streams cost 3–8× the bytes
- * for a difference most people never see on a phone, and every file here ends up
- * on a Blossom server owned by the user. There is deliberately no 1080p/1440p/4K
- * option: [MAX_SUPPORTED_HEIGHT] is enforced by the UI, by
- * [LinkedMediaInfo.availableHeights], and again inside
- * [LinkedMediaCommandBuilder], so no code path can request more.
+ * Download quality tiers (the approved "run 2" settings): every tier downloads
+ * at 720p max and is transcoded to 720p H.264 two-pass with tier bitrates
+ * before upload. [maxHeight] stays 720 for all tiers so the yt-dlp format
+ * selection is unchanged; [videoKbps]/[audioKbps]/[preset] drive the transcode.
  */
 @Serializable
 enum class LinkedVideoQuality(
     val id: String,
     val label: String,
     val maxHeight: Int?,
+    val videoKbps: Int,
+    val audioKbps: Int,
+    val preset: String,
 ) {
-    BEST("best", "Best (720p max)", 720),
-    P720("720p", "720p", 720),
-    P480("480p", "480p", 480),
-    P360("360p", "360p (smallest)", 360),
+    HIGH("high", "High", 720, 950, 128, "slow"),
+    MID("mid", "Mid", 720, 620, 96, "medium"),
+    LOW("low", "Low", 720, 300, 64, "fast"),
     ;
 
     companion object {
@@ -81,16 +79,16 @@ enum class LinkedVideoQuality(
         const val MAX_SUPPORTED_HEIGHT: Int = 720
 
         /** Quality used for bridged-account media: small, fast, unattended. */
-        val BRIDGE: LinkedVideoQuality = P360
+        val BRIDGE: LinkedVideoQuality = LOW
 
-        /** Ids that existed before the 720p ceiling and must degrade gracefully. */
-        private val LEGACY_IDS = setOf("1080p", "1440p", "2160p", "4320p", "4k")
+        /** Ids that existed before the High/Mid/Low tiers and degrade gracefully. */
+        private val LEGACY_IDS = setOf("best", "720p", "1080p", "1440p", "2160p", "4320p", "4k")
 
         fun fromId(id: String?): LinkedVideoQuality {
             val raw = id?.trim().orEmpty()
             entries.firstOrNull { it.id.equals(raw, ignoreCase = true) }?.let { return it }
-            if (LEGACY_IDS.any { it.equals(raw, ignoreCase = true) }) return P720
-            return BEST
+            if (LEGACY_IDS.any { it.equals(raw, ignoreCase = true) }) return HIGH
+            return MID
         }
 
         /** Clamps an arbitrary requested height to [MAX_SUPPORTED_HEIGHT]. */
@@ -99,23 +97,21 @@ enum class LinkedVideoQuality(
     }
 }
 
-/** Target audio bitrate/quality when extracting audio via yt-dlp + FFmpeg. */
+/** Audio quality tier paired with [LinkedVideoQuality] (yt-dlp extract arg + transcode bitrate). */
 @Serializable
 enum class LinkedAudioQuality(
     val id: String,
     val label: String,
     val ytDlpQualityArg: String,
 ) {
-    BEST("best", "Best", "0"),
-    K320("320k", "320 kbps", "320K"),
-    K192("192k", "192 kbps", "192K"),
-    K128("128k", "128 kbps", "128K"),
-    K96("96k", "96 kbps", "96K"),
+    HIGH("high", "High", "128K"),
+    MID("mid", "Mid", "96K"),
+    LOW("low", "Low", "64K"),
     ;
 
     companion object {
         fun fromId(id: String?): LinkedAudioQuality =
-            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: BEST
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: MID
     }
 }
 
@@ -213,8 +209,8 @@ data class LinkedMediaDownloadRequest(
     val mediaType: LinkedMediaType = LinkedMediaType.VIDEO,
     val videoFormat: LinkedVideoFormat = LinkedVideoFormat.MP4,
     val audioFormat: LinkedAudioFormat = LinkedAudioFormat.MP3,
-    val videoQuality: LinkedVideoQuality = LinkedVideoQuality.BEST,
-    val audioQuality: LinkedAudioQuality = LinkedAudioQuality.BEST,
+    val videoQuality: LinkedVideoQuality = LinkedVideoQuality.MID,
+    val audioQuality: LinkedAudioQuality = LinkedAudioQuality.MID,
     val explicitFormatId: String? = null,
     /**
      * Height of [explicitFormatId] as reported by the probe. Required to honour
