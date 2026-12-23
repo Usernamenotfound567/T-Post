@@ -231,6 +231,14 @@ private fun OutboxPostCard(
             overflow = TextOverflow.Ellipsis,
         )
 
+        post.sentAtEpochMs?.let { sentAt ->
+            Text(
+                text = "sent " + java.text.SimpleDateFormat("dd.MM. HH:mm", java.util.Locale.getDefault())
+                    .format(java.util.Date(sentAt)),
+                style = BonyType.meta.copy(color = BonyColors.TextMute),
+            )
+        }
+
         post.lastError?.takeIf { it.isNotBlank() }?.let { err ->
             Text(
                 text = "error: $err",
