@@ -223,10 +223,9 @@ class OutboxWorker(
                         sentAtEpochMs = System.currentTimeMillis(),
                     ),
                 )
-                // Clean up private media copies
-                for (att in updatedAttachments) {
-                    runCatching { File(att.localFilePath).delete() }
-                }
+                // Sent posts stay in the Outbox for offline reading: keep the
+                // row AND the local media copies. Cleanup happens only when the
+                // user manually deletes the post (OutboxViewModel.deletePost).
                 if (post.notifyOnSent) {
                     postStatusNotification(
                         post.id.toInt(),
