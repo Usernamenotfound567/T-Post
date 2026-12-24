@@ -3,59 +3,63 @@ package social.tbone.bridge
 /**
  * Spreads bridge syncs out in time.
  *
- * A device can run a dozen social bridges. Before this existed they all fired
- * together: bridges created in one sitting shared an interval, and after a
- * reboot every overdue bridge was re-armed for "now + 15 s". The result was a
- * burst — every bridged account published within the same few seconds, the
- * device downloaded, transcoded and uploaded for all of them at once, and
- * anyone following those accounts saw one solid block of mirrored posts.
+ * A device can run a dozen social bridges. They used to fire near one another —
+ * each wakeup sat in a window of at most 10 minutes — so a page full of bridged
+ * accounts published in the same few seconds.
  *
- * Each bridge now gets a stable phase of its own:
+ * Now every enabled bridge is assigned a **distinct minute mark inside the
+ * hour** (or inside the bridge's own interval when that is shorter), computed
+ * once for the whole set and re-assigned whenever the set changes (a bridge is
+ * added, removed, enabled/disabled or its interval changes). With [count]
+ * bridges the marks are evenly spaced: index 0 lands at minute 0,
+ * index 1 at minute `window / count`, … So 3 bridges fire at minutes 0, 20
+ * and 40 of the hour; 6 bridges at 0, 10, 20, 30, 40, 50. Adding a bridge
+ * re-balances everyone — that is the requested behaviour.
  *
- *  - [offsetFor] derives a delay from the bridge's Nostr pubkey (stable across
- *    restarts, re-installs and backup restores) inside a window tied to the
- *    sync interval, so the sync interval stays roughly what the user chose.
- *  - [nextGridTimeMs] places the wakeup on a wall-clock grid of one interval
- *    per bridge, shifted by that offset. The phase never drifts, because each
- *    wakeup is computed from the grid rather than from "whenever the last sync
- *    finished".
- *  - [catchUpDelayMs] is the same idea for bridges that are overdue after the
- *    device was off: they run shortly after start, but one after another.
- *
- * Pure Kotlin so the bounds are unit-tested.
+ * The wakeup itself is still placed on the bridge's own interval grid:
+ * [nextGridTimeMs] picks the next `k * interval + offset` strictly after now,
+ * so the phase never drifts.
  */
 object BridgeSyncStagger {
-
-    /** Longest a periodic wakeup is shifted to keep bridges apart. */
-    const val MAX_STAGGER_MS = 10L * 60_000L
-
-    /** Shortest shift, so even two bridges never share a wakeup instant. */
-    const val MIN_STAGGER_MS = 20_000L
 
     /** Base delay before the first overdue bridge runs after boot / app start. */
     const val CATCH_UP_BASE_MS = 15_000L
 
+    /** Gap between overdue bridges catching up — one bridge after another. */
+    const val CATCH_UP_STEP_MS = 30_000L
+
     /**
-     * Stable per-bridge shift, in milliseconds, inside
-     * `[MIN_STAGGER_MS, min(interval / 2, MAX_STAGGER_MS))`.
-     *
-     * Never more than half the sync interval, so a bridge still checks its
-     * source about as often as the user asked. A window narrower than
-     * [MIN_STAGGER_MS] (sub-minute intervals) simply splits the window.
+     * The window the marks spread across, in minutes: the bridge's own sync
+     * interval, never more than one hour.
      */
-    fun offsetFor(stableKey: String, intervalMinutes: Int): Long {
-        val intervalMs = intervalMinutes.coerceAtLeast(1) * 60_000L
-        val window = minOf(intervalMs / 2, MAX_STAGGER_MS)
-        if (window <= MIN_STAGGER_MS) return window / 2
-        return MIN_STAGGER_MS + (stableHash(stableKey) % (window - MIN_STAGGER_MS))
+    fun windowMinutes(intervalMinutes: Int): Int =
+        minOf(intervalMinutes.coerceAtLeast(1), 60)
+
+    /**
+     * The distinct minute-mark offset for the [index]-th bridge among [count],
+     * in milliseconds. `index` is the bridge's position in the sorted enabled
+     * set. Distinct marks per the set — two bridges never share the same wall
+     * clock minute.
+     */
+    fun slotOffsetMs(index: Int, count: Int, intervalMinutes: Int): Long {
+        val window = windowMinutes(intervalMinutes)
+        if (count <= 1) return 0L
+        val safeIndex = index.coerceIn(0, count - 1)
+        val rawStep = window.toDouble() / count
+        if (rawStep < 1.0) {
+            // More bridges than minute slots — fall back to one minute apart, wrapping.
+            return (safeIndex % window) * 60_000L
+        }
+        // Integer-minute steps keep every mark distinct and land on :00 of the minute.
+        val step = rawStep.toInt().coerceAtLeast(1)
+        return safeIndex * step * 60_000L
     }
 
     /**
      * The next wakeup for a bridge on its own interval grid: the earliest
-     * `k * interval + offset` strictly after [nowMs]. With `offset` from
-     * [offsetFor] the result is between `now + interval - window` and
-     * `now + interval`, so the wait is always a sensible fraction of the
-     * interval and the bridge keeps its phase forever.
+     * `k * interval + offset` strictly after [nowMs]. With the offset from
+     * [slotOffsetMs] the result lands on that bridge's wall-clock minute and
+     * the bridge keeps its phase forever.
      */
     fun nextGridTimeMs(nowMs: Long, intervalMinutes: Int, offsetMs: Long): Long {
         val intervalMs = intervalMinutes.coerceAtLeast(1) * 60_000L
@@ -66,18 +70,23 @@ object BridgeSyncStagger {
         return (elapsedIntervals + 1) * intervalMs + offset
     }
 
-    /** When an overdue bridge should run after the device wakes up or the app starts. */
-    fun catchUpDelayMs(stableKey: String, intervalMinutes: Int): Long =
-        CATCH_UP_BASE_MS + offsetFor(stableKey, intervalMinutes)
+    /**
+     * When an overdue bridge should run after the device wakes up or the app
+     * starts — the first bridge shortly after start, the rest one after
+     * another, so a boot burst does not stampede.
+     */
+    fun catchUpDelayMs(index: Int, count: Int, intervalMinutes: Int): Long =
+        CATCH_UP_BASE_MS + (index.coerceIn(0, (count - 1).coerceAtLeast(0))) * CATCH_UP_STEP_MS
 
-    /** FNV-1a, folded to a non-negative Long. Deterministic across JVM versions. */
-    private fun stableHash(key: String): Long {
-        var hash = 0x811c9dc5L
-        for (byte in key.toByteArray(Charsets.UTF_8)) {
-            hash = hash xor (byte.toLong() and 0xffL)
-            hash = (hash * 0x01000193L) and 0xffffffffL
-        }
-        return hash
+    /**
+     * Moves a still-valid future wakeup [nextSyncAt] onto this bridge's own grid
+     * without postponing it: the result falls within the same cycle (no later
+     * than roughly one interval) and no earlier than a few seconds from [nowMs].
+     */
+    fun rephaseTriggerAt(nextSyncAt: Long, intervalMinutes: Int, offsetMs: Long, nowMs: Long): Long {
+        val intervalMs = intervalMinutes.coerceAtLeast(1) * 60_000L
+        val candidate = nextGridTimeMs(nextSyncAt - intervalMs, intervalMinutes, offsetMs)
+        return if (candidate > nowMs + 5_000L) candidate else candidate + intervalMs
     }
 
     private fun floorDiv(x: Long, y: Long): Long {

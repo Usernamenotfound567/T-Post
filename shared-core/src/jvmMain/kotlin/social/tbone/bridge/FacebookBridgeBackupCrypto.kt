@@ -59,6 +59,8 @@ data class ExportedBridgeConfig(
     val enabled: Boolean = true,
     val includeSourceLink: Boolean = false,
     val bridgePinnedComments: Boolean = true,
+    /** When true, posts that carry a video are never bridged. */
+    val skipVideos: Boolean = false,
     /** [BridgeTimestampMode.id] — how bridged notes are timestamped ("bridged" default). */
     val timestampMode: String = BridgeTimestampMode.BRIDGED_TIME.id,
     val createdAt: Long,

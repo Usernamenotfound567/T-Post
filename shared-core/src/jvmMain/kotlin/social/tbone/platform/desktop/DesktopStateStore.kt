@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import social.tbone.Tunables
+import social.tbone.meme.MemeMachineConfig
 import social.tbone.bridge.BridgePlatform
 import social.tbone.bridge.BridgeTimestampMode
 import java.io.File
@@ -50,6 +51,8 @@ data class DesktopBridgedPostRecord(
     val textPreview: String = "",
     val mediaCount: Int = 0,
     val permalinkUrl: String? = null,
+    val pinnedCommentFingerprint: String? = null,
+    val pinnedCommentEventId: String? = null,
 )
 
 @Serializable
@@ -67,6 +70,12 @@ data class DesktopBridgeRecord(
     val timestampMode: String = BridgeTimestampMode.BRIDGED_TIME.id,
     val createdAtSec: Long = System.currentTimeMillis() / 1000L,
     val lastSyncSec: Long? = null,
+    /** Persisted next wakeup time: the bridge's distinct minute-mark in the hour. */
+    val nextSyncSec: Long? = null,
+    /** Skip video downloads/uploads for this bridge (posts still bridge as photo/text notes). */
+    val skipVideos: Boolean = false,
+    /** Bridge the author's pinned comment (if any) as a reply under each bridged post. */
+    val bridgePinnedComments: Boolean = true,
     val lastStatus: String? = null,
     val bridgedPosts: List<DesktopBridgedPostRecord> = emptyList(),
 ) {
@@ -171,6 +180,9 @@ data class DesktopAppStateData(
     val mediaFolders: List<DesktopMediaFolder> = emptyList(),
     val mediaBlobs: List<DesktopBlossomBlob> = emptyList(),
     val bridges: List<DesktopBridgeRecord> = emptyList(),
+    val memeMachine: MemeMachineConfig? = null,
+    val memeNotification: String? = null,
+    val memeNotificationAtSec: Long? = null,
     val scheduledNotes: List<DesktopScheduledNoteRecord> = emptyList(),
     val outboxPosts: List<DesktopOutboxPost> = emptyList(),
     val deadManSwitch: DesktopDeadManSwitchConfig = DesktopDeadManSwitchConfig(),

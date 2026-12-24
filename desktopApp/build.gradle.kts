@@ -29,6 +29,20 @@ kotlin {
     }
 }
 
+// The JVM target for both Kotlin AND Java is fixed to 17 so desktop builds
+// don't depend on whatever JDK happens to be on the build machine (CI uses 17,
+// local dev may use 21 — without this, Java sources compile to 21 bytecode and
+// Kotlin to 17, which fails the "Inconsistent JVM-target compatibility" check).
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+    withSourcesJar()
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.release.set(17)
+}
+
 dependencies {
     implementation(project(":shared-core"))
     implementation(compose.material3)

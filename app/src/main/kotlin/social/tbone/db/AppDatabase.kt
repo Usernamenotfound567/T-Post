@@ -29,7 +29,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         OutboxPostEntity::class,
         OutboxAttachmentEntity::class,
     ],
-    version = 25,
+    version = 26,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun eventDao(): EventDao
@@ -468,6 +468,14 @@ abstract class AppDatabase : RoomDatabase() {
          * every bridge created before this release has its kind-0 profile
          * re-published with the attribution line on the next start or sync.
          */
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `fb_bridges` ADD COLUMN `skipVideos` INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
         val MIGRATION_24_25 = object : Migration(24, 25) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(

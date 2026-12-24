@@ -4,6 +4,43 @@ All notable changes to T-Post are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] — 2026-12-24
+
+### Added
+- **Meme Machine** (Android and Desktop): a per-day-posted image tool that
+  spreads exactly N posts evenly across a chosen daily window (e.g. Fri
+  7:00–19:00 with 4 posts), posting pictures from a user-managed queue via the
+  active account as kind-1 notes with `imeta` attachments. Off-window days
+  post nothing; when the queue empties the machine stops posting and notifies
+  the user once.
+- **Bridged pinned comments**: an author's pinned comment from a bridged post
+  is bridged as a NIP-10 reply under the post (root = the bridged note).
+  Enabled by default per bridge; can be toggled in the bridge list and is
+  carried through bridge backup export/import.
+- The desktop bridge now shows a **Pinned comments: ON/OFF** toggle (same as
+  the Android "Bridge pinned comments" switch) plus a new **Skip posts with
+  videos** checkbox (and per-bridge toggle) in the add-bridge dialog.
+
+### Changed
+- Bridge scheduling is now **staggered**: adding or re-syncing a bridge
+  re-balances the whole enabled set so each bridge lands on its own minute
+  mark of the hour and they no longer pile up in the same short period.
+
+### Fixed
+- **Bridged posts with videos were published as photos**: the parser no longer
+  mistakes a video post's poster frame for an image, and the merge now lets
+  the desktop SSR video win over the plugin's image/poster-frame view.
+- **Wrong-post pinned comments**: the same-story matcher no longer conflates
+  distinct posts via profile-root permalinks (or via identical empty
+  captions), and comment extraction now skips nested/shared-story subtrees so
+  a shared story's comments are never bridged under the hosting post.
+- **Pinning comments too often missed**: bridges now prefer the pinned
+  comment carried in the fresh timeline payload, then fall back to a capped
+  permalink re-fetch (max 6 per sync), and a follow-up pass re-checks recent
+  posts for a pinned comment that appeared after the first sync.
+- Desktop bridge export/import now round-trips `bridgePinnedComments` and the
+  per-post pinned-comment fingerprint/event-id.
+
 ## [0.8.19] — 2026-12-23
 
 ### Added

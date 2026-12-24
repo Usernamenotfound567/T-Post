@@ -123,6 +123,7 @@ class FacebookBridgeManager @Inject constructor(
         includeSourceLink: Boolean = false,
         bridgePinnedComments: Boolean = true,
         timestampMode: BridgeTimestampMode = BridgeTimestampMode.BRIDGED_TIME,
+        skipVideos: Boolean = false,
         onStep: (BridgeCreationStep) -> Unit = {},
     ): FacebookBridgeEntity = withContext(Dispatchers.IO) {
         val canonicalUrl = SocialBridgeUrlNormalizer.normalize(platform, rawProfileInput)
@@ -232,6 +233,7 @@ class FacebookBridgeManager @Inject constructor(
             enabled = true,
             includeSourceLink = includeSourceLink,
             bridgePinnedComments = bridgePinnedComments,
+            skipVideos = skipVideos,
             timestampMode = timestampMode.id,
             createdAt = now,
             lastSyncAt = now,
@@ -246,9 +248,17 @@ class FacebookBridgeManager @Inject constructor(
         var bridge = initialEntity.copy(id = bridgeId)
 
         // 6. Handle initial posts: either backfill N newest posts or mark baseline seen.
+        // Posts carrying a video are skipped entirely when skipVideos is on — they
+        // are neither published nor baselined, so flipping the flag off re-surfaces
+        // them on the next sync.
         val sortedNewestFirst = profile.posts.sortedByDescending { it.createdAtSec }
-        val toPublish = sortedNewestFirst.take(initialBackfill.limit).sortedBy { it.createdAtSec }
-        val toBaseline = sortedNewestFirst.drop(initialBackfill.limit)
+        val publishable = if (skipVideos) {
+            sortedNewestFirst.filter { it.videos.isEmpty() }
+        } else {
+            sortedNewestFirst
+        }
+        val toPublish = publishable.take(initialBackfill.limit).sortedBy { it.createdAtSec }
+        val toBaseline = publishable.drop(initialBackfill.limit)
 
         for (post in toBaseline) {
             dao.insertPost(
@@ -331,8 +341,11 @@ class FacebookBridgeManager @Inject constructor(
             }
         }
 
-        // 7. Schedule AlarmManager wakeup.
-        val nextSyncAt = alarmScheduler.schedule(bridge)
+        // 7. Schedule AlarmManager wakeup. Adding this bridge re-balances the
+        // whole enabled set: every bridge (including the new one) shifts onto its
+        // own distinct minute-mark of the hour.
+        val scheduled = alarmScheduler.rescheduleAll(dao.getAll())
+        val nextSyncAt = scheduled[bridge.id] ?: alarmScheduler.schedule(bridge, enabledBridgeSet())
         val statusSummary = when {
             publishError != null && publishedCount == 0 -> "created · initial post failed"
             publishedCount > 0 -> "created · $publishedCount post${if (publishedCount == 1) "" else "s"} bridged"
@@ -409,7 +422,14 @@ class FacebookBridgeManager @Inject constructor(
 
                 val newPosts = fetched.posts
                     .filter { it.hasPublishableContent && it.fingerprint !in processed }
+                    .filter { post -> !effectiveBridge.skipVideos || post.videos.isEmpty() }
                     .sortedBy { it.createdAtSec } // oldest first so feed chronology stays natural
+                if (effectiveBridge.skipVideos) {
+                    val skippedByFlag = fetched.posts.count { post -> post.videos.isNotEmpty() && post.fingerprint !in processed }
+                    if (skippedByFlag > 0) {
+                        Timber.i("fb-bridge: skipping %d video post(s) for bridge=%d (skipVideos)", skippedByFlag, bridge.id)
+                    }
+                }
 
                 var publishedCount = 0
                 var pinnedCommentsPublished = 0
@@ -484,7 +504,7 @@ class FacebookBridgeManager @Inject constructor(
                 // (common when a page posts first and drops/pins a link comment minutes later).
                 if (effectiveBridge.bridgePinnedComments) {
                     val fetchedByFingerprint = fetched.posts.associateBy { it.fingerprint }
-                    val recentNeedingCheck = dao.getRecentPostsWithoutPinnedComment(bridge.id, limit = 3)
+                    val recentNeedingCheck = dao.getRecentPostsWithoutPinnedComment(bridge.id, limit = 5)
                     for (row in recentNeedingCheck) {
                         val freshPost = fetchedByFingerprint[row.postFingerprint]
                         val permalink = freshPost?.permalinkUrl
@@ -538,7 +558,7 @@ class FacebookBridgeManager @Inject constructor(
                 val now = System.currentTimeMillis()
                 val totalSynced = dao.countPublishedPosts(bridge.id)
                 val nextSyncAt = if (rescheduleAfter && bridge.enabled) {
-                    alarmScheduler.schedule(bridge)
+                    alarmScheduler.schedule(bridge, enabledBridgeSet())
                 } else {
                     bridge.nextSyncAt
                 }
@@ -583,7 +603,7 @@ class FacebookBridgeManager @Inject constructor(
                 Timber.w(e, "fb-bridge: sync failed for bridge=%d", bridgeId)
                 val now = System.currentTimeMillis()
                 val nextSyncAt = if (rescheduleAfter && bridge.enabled) {
-                    alarmScheduler.schedule(bridge)
+                    alarmScheduler.schedule(bridge, enabledBridgeSet())
                 } else {
                     bridge.nextSyncAt
                 }
@@ -599,6 +619,8 @@ class FacebookBridgeManager @Inject constructor(
             }
         }
     }
+
+    private suspend fun enabledBridgeSet() = dao.getAllEnabled().sortedBy { it.id }
 
     /**
      * Re-fetches the Facebook profile's name, bio, avatar, and banner, uploads
@@ -728,7 +750,8 @@ class FacebookBridgeManager @Inject constructor(
         val bridge = dao.getById(bridgeId) ?: return@withContext
         val clamped = intervalMinutes.coerceAtLeast(FacebookBridgeAlarmScheduler.MIN_INTERVAL_MINUTES)
         val updated = bridge.copy(syncIntervalMinutes = clamped)
-        val nextSyncAt = if (updated.enabled) alarmScheduler.schedule(updated) else null
+        val scheduled = alarmScheduler.rescheduleAll(dao.getAll())
+        val nextSyncAt = scheduled[updated.id]
         dao.update(updated.copy(nextSyncAt = nextSyncAt))
     }
 
@@ -736,7 +759,9 @@ class FacebookBridgeManager @Inject constructor(
     suspend fun setBridgeEnabled(bridgeId: Long, enabled: Boolean) = withContext(Dispatchers.IO) {
         val bridge = dao.getById(bridgeId) ?: return@withContext
         val nextSyncAt = if (enabled) {
-            alarmScheduler.schedule(bridge.copy(enabled = true))
+            // Persist first so the whole-set reschedule sees the new membership.
+            dao.update(bridge.copy(enabled = true))
+            alarmScheduler.rescheduleAll(dao.getAll())[bridge.id]
         } else {
             alarmScheduler.cancel(bridge.id)
             null
@@ -770,6 +795,12 @@ class FacebookBridgeManager @Inject constructor(
     suspend fun setBridgePinnedComments(bridgeId: Long, enabled: Boolean) = withContext(Dispatchers.IO) {
         val bridge = dao.getById(bridgeId) ?: return@withContext
         dao.update(bridge.copy(bridgePinnedComments = enabled))
+    }
+
+    /** Toggles whether posts that carry a video are skipped instead of bridged. */
+    suspend fun setBridgeSkipVideos(bridgeId: Long, skip: Boolean) = withContext(Dispatchers.IO) {
+        val bridge = dao.getById(bridgeId) ?: return@withContext
+        dao.update(bridge.copy(skipVideos = skip))
     }
 
     /**
@@ -818,6 +849,7 @@ class FacebookBridgeManager @Inject constructor(
                     enabled = bridge.enabled,
                     includeSourceLink = bridge.includeSourceLink,
                     bridgePinnedComments = bridge.bridgePinnedComments,
+                    skipVideos = bridge.skipVideos,
                     timestampMode = bridge.timestampMode,
                     createdAt = bridge.createdAt,
                     lastSyncAt = bridge.lastSyncAt,
@@ -939,6 +971,7 @@ class FacebookBridgeManager @Inject constructor(
                 enabled = payload.bridge.enabled,
                 includeSourceLink = payload.bridge.includeSourceLink,
                 bridgePinnedComments = payload.bridge.bridgePinnedComments,
+                skipVideos = payload.bridge.skipVideos,
                 timestampMode = BridgeTimestampMode.fromId(payload.bridge.timestampMode).id,
                 lastStatus = "imported backup",
                 lastError = null,
@@ -959,6 +992,7 @@ class FacebookBridgeManager @Inject constructor(
                 enabled = payload.bridge.enabled,
                 includeSourceLink = payload.bridge.includeSourceLink,
                 bridgePinnedComments = payload.bridge.bridgePinnedComments,
+                skipVideos = payload.bridge.skipVideos,
                 timestampMode = BridgeTimestampMode.fromId(payload.bridge.timestampMode).id,
                 createdAt = payload.bridge.createdAt.takeIf { it > 0L } ?: now,
                 lastSyncAt = payload.bridge.lastSyncAt,
@@ -990,7 +1024,8 @@ class FacebookBridgeManager @Inject constructor(
 
         val totalSynced = dao.countPublishedPosts(bridgeId).coerceAtLeast(payload.bridge.syncedPostCount)
         val nextSyncAt = if (savedBridge.enabled) {
-            alarmScheduler.schedule(savedBridge)
+            val scheduled = alarmScheduler.rescheduleAll(dao.getAll())
+            scheduled[savedBridge.id]
         } else {
             alarmScheduler.cancel(bridgeId)
             null
@@ -1519,7 +1554,7 @@ class FacebookBridgeManager @Inject constructor(
     }
 
     companion object {
-        private const val MAX_PERMALINK_FETCHES_PER_SYNC = 3
+        private const val MAX_PERMALINK_FETCHES_PER_SYNC = 6
 
         /**
          * Minimum time between two bridged posts from this device, whatever

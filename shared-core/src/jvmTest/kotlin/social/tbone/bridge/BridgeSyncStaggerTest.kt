@@ -6,73 +6,79 @@ import org.junit.Test
 
 class BridgeSyncStaggerTest {
 
-    private val pubkeys = (1..12).map { "%064x".format(it * 7919L) }
-
     @Test
-    fun `offset is stable for the same bridge`() {
-        val key = pubkeys.first()
-
-        assertEquals(
-            BridgeSyncStagger.offsetFor(key, 60),
-            BridgeSyncStagger.offsetFor(key, 60),
-        )
-    }
-
-    @Test
-    fun `offset stays inside a window tied to the interval`() {
-        for (interval in listOf(15, 30, 60, 360, 1440)) {
-            val window = minOf(interval * 60_000L / 2, BridgeSyncStagger.MAX_STAGGER_MS)
-            for (key in pubkeys) {
-                val offset = BridgeSyncStagger.offsetFor(key, interval)
-                assertTrue("offset $offset below floor for $interval", offset >= BridgeSyncStagger.MIN_STAGGER_MS)
-                assertTrue("offset $offset over window for $interval", offset < window)
+    fun `marks are distinct and evenly spaced for the whole window`() {
+        for (count in 1..8) {
+            val offsets = (0 until count).map { BridgeSyncStagger.slotOffsetMs(it, count, 60) }
+            assertEquals(count, offsets.distinct().size)
+            // Distinct marks, all inside the hour.
+            offsets.forEach { assertTrue(it in 0L..59L * 60_000L) }
+            // Ordered, strictly increasing, and all inside the window.
+            offsets.forEachIndexed { i, o ->
+                assertTrue("offset $o for index $i of $count", o in 0L..(59L * 60_000L))
+                if (i > 0) assertTrue(offsets[i] > offsets[i - 1])
             }
         }
     }
 
     @Test
-    fun `offset never exceeds half the sync interval`() {
-        // A 15-minute bridge is never pushed more than 7.5 minutes out.
-        pubkeys.forEach { key ->
-            assertTrue(BridgeSyncStagger.offsetFor(key, 15) < 7.5 * 60_000L)
-        }
+    fun `a single bridge takes minute zero`() {
+        assertEquals(0L, BridgeSyncStagger.slotOffsetMs(0, 1, 60))
     }
 
     @Test
-    fun `a dozen bridges do not share a wakeup instant`() {
-        val offsets = pubkeys.map { BridgeSyncStagger.offsetFor(it, 60) }.sorted()
+    fun `short intervals keep the spread inside the interval`() {
+        val offsets = (0 until 4).map { BridgeSyncStagger.slotOffsetMs(it, 4, 30) }
+        offsets.forEach { assertTrue(it < 30L * 60_000L) }
+        assertEquals(4, offsets.distinct().size)
+    }
 
-        // Hashing cannot promise uniqueness, but distinct bridges must spread
-        // over most of the window instead of piling on one value.
-        assertTrue(offsets.distinct().size >= 10)
-        assertTrue(offsets.last() - offsets.first() > 5 * 60_000L)
+    @Test
+    fun `interval smaller than window uses interval as the window`() {
+        assertEquals(15, BridgeSyncStagger.windowMinutes(15))
+        assertEquals(60, BridgeSyncStagger.windowMinutes(60))
+        assertEquals(60, BridgeSyncStagger.windowMinutes(1440))
+    }
+
+    @Test
+    fun `more bridges than minute slots still produce distinct minutes`() {
+        // 20 bridges on a 15-minute interval: window 15, so all distinct minutes 0..14.
+        val offsets = (0 until 20).map { BridgeSyncStagger.slotOffsetMs(it, 20, 15) }
+        assertEquals(15, offsets.distinct().size)  // minutes 0..14, twice
+        offsets.forEach { assertTrue(it < 15L * 60_000L) }
     }
 
     @Test
     fun `periodic wakeups land on the bridge's own grid and keep their phase`() {
-        val offset = BridgeSyncStagger.offsetFor(pubkeys[0], 60)
         val interval = 60 * 60_000L
         val now = 1_795_000_000_000L
-
-        val next = BridgeSyncStagger.nextGridTimeMs(now, 60, offset)
-
-        assertTrue(next > now)
-        // Wait is between (interval - window) and the full interval.
-        assertTrue(next - now <= interval)
-        assertTrue(next - now >= interval - BridgeSyncStagger.MAX_STAGGER_MS)
-        // Phase is preserved: every wakeup sits offset ms past an interval edge.
-        assertEquals(offset, next % interval)
-        // Syncing a little late (the sync itself takes time) does not move the
-        // next wakeup — the grid, not the finish time, decides.
-        assertEquals(next + interval, BridgeSyncStagger.nextGridTimeMs(next + 2_000L, 60, offset))
+        for (offset in listOf(0L, 10L * 60_000L, 40L * 60_000L)) {
+            val next = BridgeSyncStagger.nextGridTimeMs(now, 60, offset)
+            assertTrue(next > now)
+            assertTrue(next - now <= interval)
+            assertEquals(offset, next % interval)
+            assertEquals(next + interval, BridgeSyncStagger.nextGridTimeMs(next + 2_000L, 60, offset))
+        }
     }
 
     @Test
     fun `catch-up runs shortly after start and spreads overdue bridges`() {
-        val delays = pubkeys.map { BridgeSyncStagger.catchUpDelayMs(it, 60) }
-
+        val delays = (0 until 6).map { BridgeSyncStagger.catchUpDelayMs(it, 6, 60) }
         delays.forEach { assertTrue(it >= BridgeSyncStagger.CATCH_UP_BASE_MS) }
-        delays.forEach { assertTrue(it < BridgeSyncStagger.CATCH_UP_BASE_MS + BridgeSyncStagger.MAX_STAGGER_MS) }
-        assertTrue(delays.distinct().size >= 10)
+        assertEquals(6, delays.distinct().size)
+        delays.forEachIndexed { i, d ->
+            assertEquals(i * BridgeSyncStagger.CATCH_UP_STEP_MS, d - BridgeSyncStagger.CATCH_UP_BASE_MS)
+        }
+    }
+
+    @Test
+    fun `rephase keeps the wakeup in the same cycle but not in the past`() {
+        val interval = 60L * 60_000L
+        val now = 1_795_000_000_000L
+        // A future wakeup 40 minutes out with a slot offset.
+        val next = now + 40L * 60_000L
+        val rephased = BridgeSyncStagger.rephaseTriggerAt(next, 60, 20L * 60_000L, now)
+        assertTrue(rephased > now + 5_000L)
+        assertTrue(rephased <= next + interval)
     }
 }

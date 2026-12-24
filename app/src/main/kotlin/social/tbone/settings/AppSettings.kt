@@ -8,6 +8,9 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import social.tbone.media.blossom.BlossomServerUrl
+import social.tbone.meme.MemeMachineConfig
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import social.tbone.nostr.geohash.GeohashChannelEntry
 import social.tbone.nostr.geohash.GeohashChannelStore
 import androidx.datastore.preferences.core.edit
@@ -114,6 +117,7 @@ class AppSettings @Inject constructor(
         private val BLOSSOM_COMPRESS = booleanPreferencesKey("blossom_compress")
         private val BLOSSOM_AUDIO_COMPRESS = booleanPreferencesKey("blossom_audio_compress")
         private val BLOSSOM_POOL_SEEDED = intPreferencesKey("blossom_pool_seeded")
+        private val MEME_MACHINE_CONFIG = stringPreferencesKey("meme_machine_config")
 
         /**
          * "Beaver Mode" (upstream T-Bone): an upload without a picked server
@@ -338,6 +342,10 @@ class AppSettings @Inject constructor(
     private val _dmsHidden = MutableStateFlow(false)
     val dmsHidden = _dmsHidden.asStateFlow()
 
+    /** Persisted Meme Machine configuration (scheduled picture posts). */
+    private val _memeMachineConfig = MutableStateFlow(MemeMachineConfig())
+    val memeMachineConfig = _memeMachineConfig.asStateFlow()
+
     private val _dmsPinEnabled = MutableStateFlow(false)
     val dmsPinEnabled = _dmsPinEnabled.asStateFlow()
 
@@ -539,6 +547,9 @@ class AppSettings @Inject constructor(
                 _dmsLastCheckInMillis.value = prefs[DMS_LAST_CHECKIN_MILLIS] ?: 0L
                 _dmsDeadlineMillis.value = prefs[DMS_DEADLINE_MILLIS] ?: 0L
                 _dmsHidden.value = prefs[DMS_HIDDEN] ?: false
+                _memeMachineConfig.value = prefs[MEME_MACHINE_CONFIG]?.let { json ->
+                    runCatching { Json.decodeFromString(MemeMachineConfig.serializer(), json) }.getOrNull()
+                } ?: MemeMachineConfig()
                 _dmsPinEnabled.value = prefs[DMS_PIN_ENABLED] ?: false
                 _parentalPinEnabled.value = prefs[PARENTAL_PIN_ENABLED] ?: false
                 _multiReactionsEnabled.value = prefs[MULTI_REACTIONS_ENABLED] ?: false
@@ -1235,6 +1246,14 @@ class AppSettings @Inject constructor(
 
     suspend fun setDmsPinHash(hash: String) {
         dataStore.edit { it[DMS_PIN_HASH] = hash }
+    }
+
+    suspend fun setMemeMachineConfig(config: MemeMachineConfig) {
+        _memeMachineConfig.value = config
+        val json = runCatching { Json.encodeToString(MemeMachineConfig.serializer(), config) }.getOrNull()
+        if (json != null) {
+            dataStore.edit { it[MEME_MACHINE_CONFIG] = json }
+        }
     }
 
 }

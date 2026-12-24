@@ -61,6 +61,7 @@ import social.tbone.db.ScheduledNoteEntity
 import social.tbone.ui.tools.DeadManSwitchScreen
 import social.tbone.ui.tools.FacebookBridgeScreen
 import social.tbone.ui.tools.ScheduledNoteComposerScreen
+import social.tbone.meme.MemeMachineScreen
 import social.tbone.ui.tools.OutboxComposerScreen
 import social.tbone.ui.tools.OutboxScreen
 import social.tbone.ui.tools.ScheduledNotesScreen
@@ -73,6 +74,7 @@ private const val ROUTE_TOOLS             = "tools"
 private const val ROUTE_FACEBOOK_BRIDGE   = "facebook_bridge"
 private const val ROUTE_SCHEDULED_NOTES   = "scheduled_notes"
 private const val ROUTE_DEAD_MAN_SWITCH   = "dead_man_switch"
+private const val ROUTE_MEME_MACHINE     = "meme_machine"
 private const val ROUTE_SCHEDULE_COMPOSER = "schedule_composer?mode={mode}&editId={editId}"
 private const val ROUTE_SETTINGS          = "settings"
 private const val ROUTE_CONTENT_FILTERS   = "content_filters"
@@ -181,6 +183,7 @@ fun BonyNavHost() {
                                 onOpenScheduledNotes = { navController.navigate(ROUTE_SCHEDULED_NOTES) },
                                 onOpenOutbox = { navController.navigate("outbox") },
                                 onOpenDeadManSwitch = { navController.navigate(ROUTE_DEAD_MAN_SWITCH) },
+                                onOpenMemeMachine = { navController.navigate(ROUTE_MEME_MACHINE) },
                             )
                         }
                     }
@@ -208,6 +211,11 @@ fun BonyNavHost() {
                     }
                     composable("outbox_composer") {
                         OutboxComposerScreen(
+                            onBack = { navController.popBackStack() },
+                        )
+                    }
+                    composable(ROUTE_MEME_MACHINE) {
+                        MemeMachineScreen(
                             onBack = { navController.popBackStack() },
                         )
                     }

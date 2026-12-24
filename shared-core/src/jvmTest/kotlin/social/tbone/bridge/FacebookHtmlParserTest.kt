@@ -276,4 +276,178 @@ class FacebookHtmlParserTest {
         assertEquals("https://www.facebook.com/NASA/posts/pfbidWebb123", post.permalinkUrl)
         assertEquals(pinned, post.pinnedComment)
     }
+
+    @Test
+    fun mergeAdoptsDesktopVideoAndDropsPosterImage() {
+        val plugin = FacebookProfileData(
+            canonicalUrl = "https://www.facebook.com/NASA",
+            pageId = "100044561550831",
+            name = "NASA",
+            posts = listOf(
+                FacebookPostData(
+                    fingerprint = "plugin-vid",
+                    createdAtSec = 1795200000L,
+                    text = "A clip from the launch",
+                    permalinkUrl = "https://www.facebook.com/NASA",
+                    imageUrls = listOf("https://scontent.example.net/poster.jpg"),
+                ),
+            ),
+        )
+        val desktop = FacebookProfileData(
+            canonicalUrl = "https://www.facebook.com/NASA",
+            pageId = "100044561550831",
+            name = "NASA",
+            posts = listOf(
+                FacebookPostData(
+                    fingerprint = "desktop-vid",
+                    postId = "987654321",
+                    createdAtSec = 1795200000L,
+                    text = "A clip from the launch",
+                    permalinkUrl = "https://www.facebook.com/NASA/posts/pfbidVid123",
+                    videos = listOf(
+                        BridgeVideoAttachment(
+                            pageUrl = "https://www.facebook.com/NASA/videos/42",
+                            thumbnailUrl = "https://scontent.example.net/poster.jpg",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val merged = FacebookHtmlParser.merge(plugin, desktop)
+        assertEquals(1, merged.posts.size)
+        val post = merged.posts.first()
+        assertEquals("plugin-vid", post.fingerprint)
+        assertTrue("merged post must carry the desktop video", post.videos.isNotEmpty())
+        assertTrue("merged post must not keep the poster as a photo", post.imageUrls.isEmpty())
+        assertEquals("987654321", post.postId)
+    }
+
+    @Test
+    fun differentPostsWithEmptyCaptionsDoNotMatch() {
+        val plugin = FacebookProfileData(
+            canonicalUrl = "https://www.facebook.com/NASA",
+            pageId = "100044561550831",
+            name = "NASA",
+            posts = listOf(
+                FacebookPostData(
+                    fingerprint = "plugin-photo-a",
+                    createdAtSec = 1795200000L,
+                    text = "",
+                    permalinkUrl = "https://www.facebook.com/NASA",
+                    imageUrls = listOf("https://scontent.example.net/a.jpg"),
+                ),
+            ),
+        )
+        val desktop = FacebookProfileData(
+            canonicalUrl = "https://www.facebook.com/NASA",
+            pageId = "100044561550831",
+            name = "NASA",
+            posts = listOf(
+                FacebookPostData(
+                    fingerprint = "desktop-photo-b",
+                    postId = "987654321",
+                    createdAtSec = 1795200000L,
+                    text = "",
+                    permalinkUrl = "https://www.facebook.com/NASA/posts/pfbidB123",
+                    pinnedComment = FacebookPinnedCommentData(
+                        fingerprint = "b-comment",
+                        commentId = "555",
+                        text = "Link from post B",
+                        extractedUrls = listOf("https://b.example.net/link"),
+                    ),
+                ),
+            ),
+        )
+
+        val merged = FacebookHtmlParser.merge(plugin, desktop)
+        assertEquals("two distinct photo posts stay distinct", 2, merged.posts.size)
+        // The desktop post B's comment must stay on post B, never on post A.
+        val postA = merged.posts.first { it.fingerprint == "plugin-photo-a" }
+        val postB = merged.posts.first { it.fingerprint == "desktop-photo-b" }
+        assertNull(postA.pinnedComment)
+        assertNotNull(postB.pinnedComment)
+    }
+
+    @Test
+    fun videoWithNoUsableUrlNeverKeepsPosterAsPhoto() {
+        val sampleHtml = """
+            <html><head><title>NASA</title></head><body>
+            <script type="application/json">{
+                "timeline_list_feed_units": {
+                    "edges": [{
+                        "node": {
+                            "post_id": "424242",
+                            "creation_time": 1795200000,
+                            "wwwURL": "https://www.facebook.com/NASA/posts/pfbid424242",
+                            "message": { "text": "A short clip" },
+                            "__typename": "Video",
+                            "preferred_thumbnail": "https://scontent.example.net/poster.jpg"
+                        }
+                    }]
+                }
+            }</script>
+            </body></html>
+        """.trimIndent()
+
+        val parsed = FacebookHtmlParser.parseDesktopProfileHtml(sampleHtml, "https://www.facebook.com/NASA")
+        assertNotNull(parsed)
+        parsed!!
+        // The timeline node is a Video, so the poster is not a photo.
+        val post = parsed.posts.firstOrNull()
+        assertNotNull(post)
+        post!!
+        assertTrue("poster must not be published as a photo", post.imageUrls.isEmpty())
+    }
+
+    @Test
+    fun nestedSharedStoryCommentsDoNotLeakIntoHostingPost() {
+        val sampleHtml = """
+            <html><head><title>NASA</title></head><body>
+            <script type="application/json">{
+                "timeline_list_feed_units": {
+                    "edges": [{
+                        "node": {
+                            "post_id": "424243",
+                            "creation_time": 1795201000,
+                            "wwwURL": "https://www.facebook.com/NASA/posts/pfbid424243",
+                            "message": { "text": "Hosting post" },
+                            "attachedStory": {
+                                "__typename": "attachedStory",
+                                "message": { "text": "Shared story text" },
+                                "display_comments": {
+                                    "edges": [{
+                                        "node": {
+                                            "__typename": "Comment",
+                                            "legacy_fbid": "777",
+                                            "depth": 0,
+                                            "created_time": 1795201001,
+                                            "author": {
+                                                "__typename": "Page",
+                                                "id": "100044561550831",
+                                                "name": "NASA"
+                                            },
+                                            "preferred_body": { "text": "Shared story pinned link", "ranges": [{ "entity": { "external_url": "https://shared.example.net/link" } }] }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }</script>
+            </body></html>
+        """.trimIndent()
+
+        val parsed = FacebookHtmlParser.parseDesktopProfileHtml(
+            sampleHtml, "https://www.facebook.com/NASA",
+        )
+        assertNotNull(parsed)
+        parsed!!
+        val post = parsed.posts.firstOrNull()
+        assertNotNull(post)
+        post!!
+        assertNull("shared story comments must not leak onto the hosting post", post.pinnedComment)
+    }
+
 }

@@ -41,6 +41,15 @@ object FacebookHtmlParser {
 
     private const val PAGE_PLUGIN_MARKER = "\"PagePluginV2.react\""
 
+    /**
+     * Nested-story keys whose subtrees must never be scanned for comments of
+     * the post they appear in — a shared story's comments belong to the
+     * shared story, not to the hosting post.
+     */
+    private val SKIP_NESTED_STORY_KEYS = setOf(
+        "attachedStory", "attached_story", "attached_story_v2", "shared_story", "share",
+    )
+
     private val SCRIPT_JSON_REGEX = Regex(
         """<script\b[^>]*type\s*=\s*["']application/json["'][^>]*>(.*?)</script>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
@@ -334,7 +343,7 @@ object FacebookHtmlParser {
         for (sp in secondary.posts) {
             val matchedKey = mergedPosts.entries.firstOrNull { (_, existing) ->
                 existing.fingerprint == sp.fingerprint ||
-                    postsRepresentSameStory(existing, sp)
+                    postsRepresentSameStory(existing, sp, primary.canonicalUrl)
             }?.key
 
             if (matchedKey != null) {
@@ -344,10 +353,27 @@ object FacebookHtmlParser {
                     isPostPermalink(sp.permalinkUrl, primary.canonicalUrl) -> sp.permalinkUrl
                     else -> existing.permalinkUrl ?: sp.permalinkUrl
                 }
+                // When the plugin sees this as a photo post but the desktop SSR
+                // sees it as a video, the video must win: adopt the desktop's
+                // video attachment and drop the plugin's images that are the
+                // video's poster frame. Publishing the poster as a photo is
+                // exactly the bug this merge exists to fix.
+                val mergedVideos = existing.videos.ifEmpty { sp.videos }
+                val mergedImages = if (existing.videos.isEmpty() && sp.videos.isNotEmpty()) {
+                    val posterUrls = sp.videos.mapNotNull { it.thumbnailUrl }.toSet()
+                    when {
+                        existing.imageUrls.size <= 1 -> emptyList() // single-image plugin post is the poster
+                        else -> existing.imageUrls.filter { url -> url !in posterUrls }
+                    }
+                } else {
+                    existing.imageUrls
+                }
                 mergedPosts[matchedKey] = existing.copy(
                     postId = existing.postId ?: sp.postId,
                     permalinkUrl = betterPermalink,
                     pinnedComment = existing.pinnedComment ?: sp.pinnedComment,
+                    imageUrls = mergedImages,
+                    videos = mergedVideos,
                 )
             } else {
                 mergedPosts[sp.fingerprint] = sp
@@ -501,14 +527,32 @@ object FacebookHtmlParser {
         }
     }.getOrDefault(url)
 
-    private fun postsRepresentSameStory(a: FacebookPostData, b: FacebookPostData): Boolean {
+    private fun postsRepresentSameStory(a: FacebookPostData, b: FacebookPostData, canonicalUrl: String? = null): Boolean {
+        // Same Facebook post id always means the same story.
+        if (!a.postId.isNullOrBlank() && !b.postId.isNullOrBlank() && a.postId == b.postId) {
+            return true
+        }
+        // Same post permalink means the same story. Profile-root permalinks
+        // (set by the plugin path) must never match — they are identical for
+        // every post of the profile.
+        if (canonicalUrl != null) {
+            val aPermalink = a.permalinkUrl
+            val bPermalink = b.permalinkUrl
+            if (aPermalink != null && bPermalink != null &&
+                isPostPermalink(aPermalink, canonicalUrl) && isPostPermalink(bPermalink, canonicalUrl) &&
+                aPermalink == bPermalink) {
+                return true
+            }
+        }
         val textA = normalizeForKey(a.text).take(60)
         val textB = normalizeForKey(b.text).take(60)
-        if (a.createdAtSec == b.createdAtSec && textA == textB) return true
-        // Allow small timestamp skew (<= 120s) when both carry matching non-trivial captions.
+        // Empty captions must never match — two different photo posts at the
+        // same second (or a photo and a text post) are different stories.
+        if (textA.isBlank() || textB.isBlank() || textA != textB) return false
+        if (a.createdAtSec == b.createdAtSec) return true
+        // Allow small timestamp skew (<= 120s).
         val timeDiff = kotlin.math.abs(a.createdAtSec - b.createdAtSec)
-        if (timeDiff <= 120L && textA.length >= 24 && textA == textB) return true
-        return false
+        return timeDiff <= 120L
     }
 
     private fun extractStoryNode(
@@ -527,7 +571,7 @@ object FacebookHtmlParser {
         var videoPosterUrl: String? = null
         var videoDeclared = false
 
-        walkJsonObjects(node) { d ->
+        walkJsonObjects(node, SKIP_NESTED_STORY_KEYS) { d ->
             if (creationTime == null) {
                 d.long("creation_time")?.let { creationTime = it }
             }
@@ -582,8 +626,11 @@ object FacebookHtmlParser {
         } else {
             emptyList()
         }
-        if (videos.isNotEmpty()) {
-            // The poster belongs to the video, not to the photo album.
+        if (isVideo) {
+            // The poster belongs to the video, not to the photo album. This is
+            // done even when the video itself is unusable (e.g. the timeline
+            // payload carried no usable playback URL): the thumbnail is never
+            // a photo, and must not be published as one.
             (videoPosterUrl ?: images.firstOrNull())?.let { images.remove(it) }
         }
 
@@ -695,7 +742,7 @@ object FacebookHtmlParser {
             }
         }
 
-        walkJsonObjects(element) { obj ->
+        walkJsonObjects(element, SKIP_NESTED_STORY_KEYS) { obj ->
             // Explicit pinned_comment wrapper when present.
             val pinnedObj = obj["pinned_comment"] as? JsonObject
             if (pinnedObj != null) {
@@ -991,16 +1038,26 @@ object FacebookHtmlParser {
         .trim()
 
     private fun walkJsonObjects(element: JsonElement, visitor: (JsonObject) -> Unit) {
+        walkJsonObjects(element, emptySet(), visitor)
+    }
+
+    /**
+     * Walks [element], visiting every JsonObject with [visitor]. [skipKeys] names
+     * keys whose subtrees must not be visited at all — a nested shared-story
+     * subtree (e.g. `attachedStory`) belongs to a *different* post, so it is
+     * skipped by the comment collector to keep pinned comments on the right post.
+     */
+    private fun walkJsonObjects(element: JsonElement, skipKeys: Set<String>, visitor: (JsonObject) -> Unit) {
         when (element) {
             is JsonObject -> {
                 visitor(element)
-                for (value in element.values) {
-                    walkJsonObjects(value, visitor)
+                for ((key, value) in element.entries) {
+                    if (key !in skipKeys) walkJsonObjects(value, skipKeys, visitor)
                 }
             }
             is JsonArray -> {
                 for (item in element) {
-                    walkJsonObjects(item, visitor)
+                    walkJsonObjects(item, skipKeys, visitor)
                 }
             }
             else -> Unit

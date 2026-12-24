@@ -20,11 +20,13 @@ import javax.inject.Singleton
  * to [AlarmManager.setAndAllowWhileIdle] so background wakeup sync works out of
  * the box without crashing or requiring manual Settings grants.
  *
- * Every bridge gets its own slot in time ([BridgeSyncStagger]): its wakeup
- * sits on a wall-clock grid of one sync interval, shifted by a stable per-bridge
- * offset derived from its Nostr pubkey. Bridges therefore never line up — not
- * when several are created together, and not when the device wakes up with all
- * of them overdue.
+ * Every enabled bridge owns a distinct wall-clock minute mark inside its sync
+ * interval: the whole enabled set is re-balanced whenever the set changes (a
+ * bridge is added, removed, enabled/disabled or its interval changes) and each
+ * bridge's wakeup is placed on the grid `k * interval + offset`. Bridges never
+ * pile up in the same few seconds — not when several are created together, not
+ * after a reboot with everything overdue, and not when a new bridge is added
+ * to an already-running set (every existing bridge shifts to a new mark).
  */
 @Singleton
 class FacebookBridgeAlarmScheduler @Inject constructor(
@@ -46,20 +48,19 @@ class FacebookBridgeAlarmScheduler @Inject constructor(
      * Schedules the next wakeup for [bridge] and returns the scheduled trigger
      * timestamp in epoch milliseconds.
      *
-     * Without [explicitTriggerAtMillis] the wakeup is the next point on the
-     * bridge's own interval grid after now, so it lands between
-     * `interval - stagger window` and `interval` from now and keeps the same
-     * phase on every following cycle.
-     *
+     * @param enabledBridges the full set of enabled bridges (including [bridge])
+     *   that this bridge's mark is derived from. When empty, the bridge is
+     *   treated as the only enabled bridge (mark 0).
      * @param explicitTriggerAtMillis optional override (used when preserving a
      *   future schedule across reboot).
      */
     fun schedule(
         bridge: FacebookBridgeEntity,
+        enabledBridges: List<FacebookBridgeEntity> = emptyList(),
         explicitTriggerAtMillis: Long? = null,
     ): Long {
         val intervalMinutes = bridge.syncIntervalMinutes.coerceAtLeast(MIN_INTERVAL_MINUTES)
-        val offsetMs = staggerOffset(bridge, intervalMinutes)
+        val offsetMs = slotOffsetMs(bridge, enabledBridges, intervalMinutes)
         val now = System.currentTimeMillis()
         val triggerAt = explicitTriggerAtMillis?.coerceAtLeast(now + 5_000L)
             ?: BridgeSyncStagger.nextGridTimeMs(now, intervalMinutes, offsetMs)
@@ -90,56 +91,64 @@ class FacebookBridgeAlarmScheduler @Inject constructor(
     }
 
     /**
-     * Re-schedules alarms for every enabled bridge after reboot, app update,
-     * time change, or cold start.
+     * Re-schedules alarms for every bridge after reboot, app update, time change,
+     * or cold start.
      *
-     * Bridges that are overdue — the device was off, or the app was just
-     * updated — each run shortly after start, but at their own staggered
-     * moment instead of all fifteen seconds in. A still-valid future wakeup is
-     * kept in the same cycle but moved onto the bridge's staggered grid, so
-     * bridges that used to fire together are spread out from the first cycle.
+     * Bridges that are overdue — the device was off, or the app was just updated —
+     * each run shortly after start, but at their own staggered moment instead of
+     * all fifteen seconds in. A still-valid future wakeup is kept in the same
+     * cycle but moved onto the bridge's phase-correct grid position, so bridges
+     * that used to fire together are spread out from the first cycle.
      *
      * Returns a map of `bridgeId -> scheduledTriggerAtMillis`.
      */
     fun rescheduleAll(bridges: List<FacebookBridgeEntity>): Map<Long, Long> {
         val now = System.currentTimeMillis()
+        val enabled = enabledSorted(bridges)
         val scheduled = LinkedHashMap<Long, Long>()
         for (bridge in bridges) {
             if (!bridge.enabled) {
                 cancel(bridge.id)
                 continue
             }
+            val index = enabled.indexOfFirst { it.id == bridge.id }.coerceAtLeast(0)
             val intervalMinutes = bridge.syncIntervalMinutes.coerceAtLeast(MIN_INTERVAL_MINUTES)
+            val offsetMs = slotOffsetMs(bridge, enabled, intervalMinutes)
             val next = bridge.nextSyncAt
             val triggerAt = when {
                 // Overdue while device was off — run shortly after boot/start,
                 // one bridge after another.
                 next != null && next <= now ->
-                    now + BridgeSyncStagger.catchUpDelayMs(bridge.nostrPubkey, intervalMinutes)
+                    now + BridgeSyncStagger.catchUpDelayMs(index, enabled.size, intervalMinutes)
                 // Valid future alarm within 2x interval — keep the cycle, fix the phase.
                 next != null && next <= now + intervalMinutes * 120_000L ->
-                    rephase(next, intervalMinutes, staggerOffset(bridge, intervalMinutes), now)
+                    BridgeSyncStagger.rephaseTriggerAt(next, intervalMinutes, offsetMs, now)
                 else -> null
             }
-            scheduled[bridge.id] = schedule(bridge, explicitTriggerAtMillis = triggerAt)
+            scheduled[bridge.id] = schedule(bridge, enabled, explicitTriggerAtMillis = triggerAt)
         }
         return scheduled
     }
 
-    /** This bridge's stable shift inside its interval, derived from its Nostr pubkey. */
-    private fun staggerOffset(bridge: FacebookBridgeEntity, intervalMinutes: Int): Long =
-        BridgeSyncStagger.offsetFor(bridge.nostrPubkey.ifBlank { bridge.id.toString() }, intervalMinutes)
-
     /**
-     * Moves a still-valid future wakeup [nextSyncAt] onto the bridge's own grid
-     * without postponing it: the result falls in the same cycle (no later than
-     * the original time) and never earlier than a few seconds from [now].
+     * This bridge's distinct minute-mark offset inside its interval, derived
+     * from its position in the enabled set. Two bridges in the set never share
+     * a wall-clock minute mark.
      */
-    private fun rephase(nextSyncAt: Long, intervalMinutes: Int, offsetMs: Long, now: Long): Long {
-        val intervalMs = intervalMinutes * 60_000L
-        val candidate = BridgeSyncStagger.nextGridTimeMs(nextSyncAt - intervalMs, intervalMinutes, offsetMs)
-        return if (candidate > now + 5_000L) candidate else candidate + intervalMs
+    private fun slotOffsetMs(
+        bridge: FacebookBridgeEntity,
+        enabledBridges: List<FacebookBridgeEntity>,
+        intervalMinutes: Int,
+    ): Long {
+        val enabled = enabledBridges.filter { it.enabled }.sortedBy { it.id }
+        if (enabled.isEmpty()) return 0L
+        val index = enabled.indexOfFirst { it.id == bridge.id }
+        if (index < 0) return 0L
+        return BridgeSyncStagger.slotOffsetMs(index, enabled.size, intervalMinutes)
     }
+
+    private fun enabledSorted(bridges: List<FacebookBridgeEntity>): List<FacebookBridgeEntity> =
+        bridges.filter { it.enabled }.sortedBy { it.id }
 
     private fun scheduleWakeup(triggerAtMillis: Long, pendingIntent: PendingIntent) {
         val am = alarmManager

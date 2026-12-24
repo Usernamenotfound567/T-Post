@@ -2,10 +2,12 @@ package social.tbone.platform.desktop
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import social.tbone.Tunables
 import social.tbone.bridge.BridgePlatform
+import social.tbone.bridge.BridgeSyncStagger
 import social.tbone.bridge.BridgeTimestampMode
 import social.tbone.bridge.ExportedBridgeAccount
 import social.tbone.bridge.ExportedBridgeConfig
@@ -13,10 +15,15 @@ import social.tbone.bridge.ExportedBridgedPost
 import social.tbone.bridge.FacebookBridgeBackupCrypto
 import social.tbone.bridge.FacebookBridgeBackupPayload
 import social.tbone.bridge.FacebookBridgeNoteBuilder
+import social.tbone.bridge.FacebookHtmlParser
+import social.tbone.bridge.FacebookPinnedCommentData
+import social.tbone.bridge.FacebookPostData
 import social.tbone.bridge.FacebookProfileData
 import social.tbone.bridge.FacebookProfileFetcher
 import social.tbone.bridge.SocialBridgeFetcher
 import social.tbone.bridge.SocialBridgeUrlNormalizer
+import social.tbone.bridge.BridgeMediaKind
+import social.tbone.bridge.BridgeVideoAttachment
 import social.tbone.bridge.UploadedBridgeMedia
 import social.tbone.media.BlossomLinkParser
 import social.tbone.media.FileKinds
@@ -36,6 +43,8 @@ import social.tbone.nostr.EventKind
 import social.tbone.nostr.Nip19
 import social.tbone.nostr.Nip88
 import social.tbone.nostr.UnsignedEvent
+import social.tbone.meme.MemeMachine
+import social.tbone.meme.MemeMachineConfig
 import social.tbone.nostr.hexToBytes
 import social.tbone.logging.TLog
 import social.tbone.nostr.relay.RelayPool
@@ -56,6 +65,8 @@ data class BridgeSyncSummary(
     val publishedPosts: Int,
     val skippedAlreadySynced: Int,
     val error: String? = null,
+    val pinnedCommentsPublished: Int = 0,
+    val commentsFailedMedia: Int = 0,
 )
 
 data class DueWorkSummary(
@@ -781,6 +792,8 @@ class DesktopTPostEngine(
         includeSourceLink: Boolean = false,
         pollIntervalMinutes: Int = 60,
         timestampMode: BridgeTimestampMode = BridgeTimestampMode.BRIDGED_TIME,
+        skipVideos: Boolean = false,
+        bridgePinnedComments: Boolean = true,
     ): DesktopBridgeRecord {
         val platform = platformOverride ?: SocialBridgeUrlNormalizer.detectPlatform(rawUrl)
             ?: throw IllegalArgumentException(
@@ -809,15 +822,62 @@ class DesktopTPostEngine(
             includeSourceLink = includeSourceLink,
             pollIntervalMinutes = pollIntervalMinutes.coerceIn(5, 1440),
             timestampMode = timestampMode.id,
+            skipVideos = skipVideos,
+            bridgePinnedComments = bridgePinnedComments,
         )
         store.update { s ->
             s.copy(bridges = listOf(record) + s.bridges.filterNot { it.canonicalUrl == canonical })
         }
+        rebalanceBridgesNow()
         return record
     }
 
-    fun toggleBridge(bridgeId: String, enabled: Boolean): DesktopAppStateData = store.update { s ->
-        s.copy(bridges = s.bridges.map { if (it.id == bridgeId) it.copy(enabled = enabled) else it })
+    /**
+     * Assigns every enabled bridge a distinct minute-mark of its hour (the same
+     * rule as the Android alarm scheduler) and persists the resulting next-sync
+     * timestamp. Called whenever the set changes — a bridge is added, removed,
+     * re-enabled or paused — so bridges never pile up in the same few minutes.
+     */
+    fun rebalanceBridgesNow(nowSec: Long = System.currentTimeMillis() / 1000L): DesktopAppStateData = store.update { s ->
+        val enabled = s.bridges.filter { it.enabled }.sortedBy { it.id }
+        val next = s.bridges.map { b ->
+            if (!b.enabled) return@map b.copy(nextSyncSec = null)
+            val index = enabled.indexOfFirst { it.id == b.id }.coerceAtLeast(0)
+            val interval = b.pollIntervalMinutes.coerceAtLeast(5)
+            val offsetMs = BridgeSyncStagger.slotOffsetMs(index, enabled.size, interval)
+            val triggerMs = BridgeSyncStagger.nextGridTimeMs(nowSec * 1000L, interval, offsetMs)
+            b.copy(nextSyncSec = triggerMs / 1000L)
+        }
+        s.copy(bridges = next)
+    }
+
+    /**
+     * Minute-mark offset for [bridge] among the enabled [set], in milliseconds.
+     * Falls back to 0 when the bridge is not present in the set.
+     */
+    private fun slotOffsetMsFor(bridge: DesktopBridgeRecord, set: List<DesktopBridgeRecord>): Long {
+        val enabled = set.filter { it.enabled }.sortedBy { it.id }
+        if (enabled.isEmpty()) return 0L
+        val index = enabled.indexOfFirst { it.id == bridge.id }
+        if (index < 0) return 0L
+        return BridgeSyncStagger.slotOffsetMs(index, enabled.size, bridge.pollIntervalMinutes.coerceAtLeast(5))
+    }
+
+    fun toggleBridge(bridgeId: String, enabled: Boolean): DesktopAppStateData {
+        store.update { s ->
+            s.copy(bridges = s.bridges.map { if (it.id == bridgeId) it.copy(enabled = enabled) else it })
+        }
+        return rebalanceBridgesNow()
+    }
+
+    /** Toggles whether this bridge skips video downloads/uploads. */
+    fun setBridgeSkipVideos(bridgeId: String, skip: Boolean): DesktopAppStateData = store.update { s ->
+        s.copy(bridges = s.bridges.map { if (it.id == bridgeId) it.copy(skipVideos = skip) else it })
+    }
+
+    /** Toggles whether this bridge bridges the author's pinned comment per post. */
+    fun setBridgePinnedComments(bridgeId: String, bridgePinnedComments: Boolean): DesktopAppStateData = store.update { s ->
+        s.copy(bridges = s.bridges.map { if (it.id == bridgeId) it.copy(bridgePinnedComments = bridgePinnedComments) else it })
     }
 
     fun setBridgeTimestampMode(bridgeId: String, mode: BridgeTimestampMode): DesktopAppStateData = store.update { s ->
@@ -827,7 +887,8 @@ class DesktopTPostEngine(
     fun removeBridge(bridgeId: String): DesktopAppStateData {
         val target = store.read().bridges.firstOrNull { it.id == bridgeId }
         if (target != null) vault.removePrivateKey(target.nostrPubkeyHex)
-        return store.update { s -> s.copy(bridges = s.bridges.filterNot { it.id == bridgeId }) }
+        store.update { s -> s.copy(bridges = s.bridges.filterNot { it.id == bridgeId }) }
+        return rebalanceBridgesNow()
     }
 
     suspend fun syncBridgeNow(bridgeId: String): BridgeSyncSummary {
@@ -861,7 +922,12 @@ class DesktopTPostEngine(
 
         val profileData = try {
             fetchBridgeOverride?.invoke(bridge.platform, bridge.canonicalUrl)
-                ?: bridgeFetcher.fetch(bridge.platform, bridge.canonicalUrl, enrichProfile = bridge.lastSyncSec == null)
+                ?: bridgeFetcher.fetch(
+                    bridge.platform,
+                    bridge.canonicalUrl,
+                    enrichProfile = bridge.lastSyncSec == null,
+                    includeDesktopForComments = bridge.bridgePinnedComments,
+                )
         } catch (e: Exception) {
             val err = e.message ?: e.javaClass.simpleName
             store.update { s ->
@@ -878,6 +944,9 @@ class DesktopTPostEngine(
         val newRecords = mutableListOf<DesktopBridgedPostRecord>()
         var skipped = 0
         var published = 0
+        var pinnedCommentsPublished = 0
+        var mediaUploaded = 0
+        var permalinkFetchesRemaining = MAX_PERMALINK_FETCHES_PER_SYNC
         val signer = DesktopLocalKeySigner(bridge.nostrPubkeyHex, vault)
         val tsMode = bridge.timestampModeEnum
 
@@ -886,19 +955,35 @@ class DesktopTPostEngine(
                 skipped++
                 continue
             }
+            if (bridge.skipVideos && post.videos.isNotEmpty()) {
+                // Posts carrying a video are skipped entirely — they are neither
+                // published nor recorded, so flipping the flag re-surfaces them.
+                skipped++
+                continue
+            }
 
             val uploadedMedia = mutableListOf<UploadedBridgeMedia>()
-            if (fetchBridgeOverride == null && post.imageUrls.isNotEmpty() && state.blossomServers.isNotEmpty()) {
+            if (fetchBridgeOverride == null && state.blossomServers.isNotEmpty()) {
                 val stagingDir = File(storagePaths.cacheDir, "bridge-staging").apply { mkdirs() }
-                for (imgUrl in post.imageUrls.take(4)) {
-                    runCatching {
-                        val tmpFile = bridgeFetcher.downloadImageToFile(imgUrl, stagingDir)
-                        try {
-                            val blob = uploadFileToBlossom(tmpFile)
-                            uploadedMedia += UploadedBridgeMedia(blob.url, blob.sha256, blob.mime, blob.sizeBytes)
-                        } finally {
-                            tmpFile.delete()
+                if (post.imageUrls.isNotEmpty()) {
+                    for (imgUrl in post.imageUrls.take(4)) {
+                        runCatching {
+                            val tmpFile = bridgeFetcher.downloadImageToFile(imgUrl, stagingDir)
+                            try {
+                                val blob = uploadFileToBlossom(tmpFile)
+                                uploadedMedia += UploadedBridgeMedia(blob.url, blob.sha256, blob.mime, blob.sizeBytes)
+                            } finally {
+                                tmpFile.delete()
+                            }
                         }
+                    }
+                }
+                if (post.videos.isNotEmpty() && !bridge.skipVideos) {
+                    for (video in post.videos) {
+                        runCatching {
+                            uploadBridgeVideoToBlossom(video, stagingDir, relayPublisher.buildClient(state.security.torRequired, state.security.customTorHost, state.security.customTorPort), runCatching { activeProxyUrlForDownloader(state) }.getOrNull())
+                        }.onSuccess { media -> uploadedMedia += media }
+                            .onFailure { TLog.w(it, "bridge: video upload failed for post %s", post.fingerprint) }
                     }
                 }
             }
@@ -931,6 +1016,42 @@ class DesktopTPostEngine(
             if (report.succeeded) {
                 published++
                 knownFingerprints += post.fingerprint
+
+                // Bridge the author's pinned comment (if any) as a reply under
+                // this post — exactly the same resolution path the Android
+                // bridge uses.
+                var pinnedFp: String? = null
+                var pinnedEventId: String? = null
+                if (bridge.bridgePinnedComments) {
+                    val pinned = resolvePinnedComment(
+                        bridge = bridge,
+                        post = post,
+                        permalinkBudget = permalinkFetchesRemaining,
+                        onPermalinkFetched = { permalinkFetchesRemaining-- },
+                    )
+                    if (pinned != null) {
+                        runCatching {
+                            publishPinnedCommentReply(
+                                bridge = bridge,
+                                parentEventId = signed.id,
+                                parentCreatedAtSec = signed.createdAt,
+                                parentPermalinkUrl = post.permalinkUrl,
+                                comment = pinned,
+                                signer = signer,
+                                state = state,
+                                stagingDir = if (fetchBridgeOverride == null && state.blossomServers.isNotEmpty()) {
+                                    File(storagePaths.cacheDir, "bridge-staging").apply { mkdirs() }
+                                } else null,
+                            )
+                        }.onSuccess { reply ->
+                            pinnedFp = pinned.fingerprint
+                            pinnedEventId = reply.first
+                            pinnedCommentsPublished++
+                            mediaUploaded += reply.second
+                        }.onFailure { TLog.w(it, "bridge: pinned comment publish failed for %s", post.fingerprint) }
+                    }
+                }
+
                 newRecords += DesktopBridgedPostRecord(
                     fingerprint = post.fingerprint,
                     nostrEventId = signed.id,
@@ -939,27 +1060,139 @@ class DesktopTPostEngine(
                     textPreview = post.text.take(120),
                     mediaCount = uploadedMedia.size,
                     permalinkUrl = post.permalinkUrl,
+                    pinnedCommentFingerprint = pinnedFp,
+                    pinnedCommentEventId = pinnedEventId,
                 )
             }
         }
 
-        val statusMsg = "Synced ${profileData.posts.size} fetched · $published published · $skipped skipped"
+        // Follow-up check: recent bridged posts that still lack a pinned comment
+        // get one resolved and published now (e.g. the author pinned a comment
+        // after the post was first synced).
+        val followUpPinned = mutableMapOf<String, Pair<String, String>>() // permalink fingerprint -> (comment fp, reply event id)
+        if (bridge.bridgePinnedComments && permalinkFetchesRemaining > 0) {
+            val recentNeedingCheck = bridge.bridgedPosts
+                .filter { it.pinnedCommentEventId == null }
+                .sortedByDescending { it.syncedAtSec }
+                .take(5)
+            val fetchedByFingerprint = profileData.posts.associateBy { it.fingerprint }
+            for (row in recentNeedingCheck) {
+                if (permalinkFetchesRemaining <= 0) break
+                val freshPost = fetchedByFingerprint[row.fingerprint]
+                val permalink = freshPost?.permalinkUrl
+                    ?.takeIf { FacebookHtmlParser.isPostPermalink(it, bridge.canonicalUrl) }
+                    ?: row.permalinkUrl?.takeIf { FacebookHtmlParser.isPostPermalink(it, bridge.canonicalUrl) }
+                val pinned = freshPost?.pinnedComment?.takeIf { it.hasPublishableContent }
+                    ?: if (permalink != null) {
+                        permalinkFetchesRemaining--
+                        runCatching {
+                            bridgeFetcher.fetchPinnedCommentForPost(
+                                platform = bridge.platform,
+                                permalinkUrl = permalink,
+                                pageId = null,
+                                pageName = profileData.name.ifBlank { bridge.displayName },
+                                canonicalUrl = bridge.canonicalUrl,
+                            )
+                        }.onFailure { ce ->
+                            TLog.w(ce, "bridge: follow-up permalink comment fetch failed for %s", permalink)
+                        }.getOrNull()
+                    } else null
+                if (pinned != null && pinned.fingerprint != row.pinnedCommentFingerprint) {
+                    runCatching {
+                        publishPinnedCommentReply(
+                            bridge = bridge,
+                            parentEventId = row.nostrEventId,
+                            parentCreatedAtSec = row.sourceCreatedAtSec,
+                            parentPermalinkUrl = permalink,
+                            comment = pinned,
+                            signer = signer,
+                            state = state,
+                            stagingDir = if (fetchBridgeOverride == null && state.blossomServers.isNotEmpty()) {
+                                File(storagePaths.cacheDir, "bridge-staging").apply { mkdirs() }
+                            } else null,
+                        )
+                    }.onSuccess { reply ->
+                        followUpPinned[row.fingerprint] = pinned.fingerprint to reply.first
+                        pinnedCommentsPublished++
+                        mediaUploaded += reply.second
+                    }.onFailure { ce ->
+                        TLog.w(ce, "bridge: follow-up pinned comment publish failed for fingerprint %s", row.fingerprint)
+                    }
+                }
+            }
+        }
+
+        val statusText = buildString {
+            append("Synced ${profileData.posts.size} fetched · $published published")
+            if (pinnedCommentsPublished > 0) append(" + $pinnedCommentsPublished pinned comment${if (pinnedCommentsPublished == 1) "" else "s"}")
+            if (skipped > 0) append(" · $skipped skipped")
+        }
         store.update { s ->
             s.copy(
                 bridges = s.bridges.map {
                     if (it.id == bridgeId) {
+                        val newRecordsApplied = it.bridgedPosts.map { row ->
+                            val follow = followUpPinned[row.fingerprint]
+                            if (follow == null) row else row.copy(pinnedCommentFingerprint = follow.first, pinnedCommentEventId = follow.second)
+                        }
                         it.copy(
                             displayName = profileData.name.ifBlank { it.displayName },
                             bio = profileData.bio.ifBlank { it.bio },
                             lastSyncSec = nowSec,
-                            lastStatus = statusMsg,
-                            bridgedPosts = (it.bridgedPosts + newRecords).takeLast(500),
+                            lastStatus = statusText,
+                            bridgedPosts = (newRecordsApplied + newRecords).takeLast(500),
                         )
                     } else it
                 },
             )
         }
-        return BridgeSyncSummary(bridgeId, bridge.platform, profileData.posts.size, published, skipped)
+        return BridgeSyncSummary(bridgeId, bridge.platform, profileData.posts.size, published, skipped, pinnedCommentsPublished = pinnedCommentsPublished)
+    }
+
+    /**
+     * Downloads a bridged video via yt-dlp (360p MP4, merged), re-hosts it on
+     * Blossom as a real `video/mp4`, then — best effort — re-hosts the poster
+     * frame for the `imeta` tag. Returns the media record with `kind = VIDEO`.
+     * Throws when the source exposes no playable URL (e.g. unusable attachment).
+     */
+    private suspend fun uploadBridgeVideoToBlossom(
+        video: BridgeVideoAttachment,
+        stagingDir: File,
+        httpClient: OkHttpClient,
+        proxyUrl: String?,
+    ): UploadedBridgeMedia = withContext(Dispatchers.IO) {
+        val url = video.downloadUrl
+            ?: throw IllegalArgumentException("bridge video has no playable URL")
+        val request = LinkedMediaDownloadRequest.forBridge(url)
+        val downloaded = mediaDownloader.download(request, httpClient, proxyUrl)
+        try {
+            val blob = uploadFileToBlossom(downloaded.file)
+            val posterUrl = video.thumbnailUrl
+                ?.takeIf { it.startsWith("http") }
+                ?.let { poster ->
+                    runCatching {
+                        val tmpFile = bridgeFetcher.downloadImageToFile(poster, stagingDir)
+                        try {
+                            uploadFileToBlossom(tmpFile).url
+                        } finally {
+                            tmpFile.delete()
+                        }
+                    }.onFailure { TLog.w(it, "bridge: video poster upload failed for %s", video) }
+                        .getOrNull()
+                }
+            UploadedBridgeMedia(
+                url = blob.url,
+                mime = blob.mime.ifBlank { "video/mp4" },
+                sha256 = blob.sha256,
+                sizeBytes = blob.sizeBytes,
+                kind = BridgeMediaKind.VIDEO,
+                durationSeconds = video.durationSeconds?.toDouble(),
+                thumbnailUrl = posterUrl,
+            )
+        } finally {
+            runCatching { downloaded.file.delete() }
+            runCatching { downloaded.workDir.deleteRecursively() }
+        }
     }
 
     fun exportBridgeBackup(bridgeId: String, passphrase: String): ByteArray {
@@ -980,6 +1213,8 @@ class DesktopTPostEngine(
                 syncIntervalMinutes = bridge.pollIntervalMinutes,
                 enabled = bridge.enabled,
                 includeSourceLink = bridge.includeSourceLink,
+                skipVideos = bridge.skipVideos,
+            bridgePinnedComments = bridge.bridgePinnedComments,
                 timestampMode = bridge.timestampModeEnum.id,
                 createdAt = bridge.createdAtSec,
                 lastSyncAt = bridge.lastSyncSec,
@@ -987,7 +1222,7 @@ class DesktopTPostEngine(
                 syncedPostCount = bridge.syncedPostCount,
             ),
             bridgedPosts = bridge.bridgedPosts.map { p ->
-                ExportedBridgedPost(p.fingerprint, p.sourceCreatedAtSec, p.nostrEventId, p.textPreview, p.mediaCount, p.syncedAtSec, p.permalinkUrl)
+                ExportedBridgedPost(p.fingerprint, p.sourceCreatedAtSec, p.nostrEventId, p.textPreview, p.mediaCount, p.syncedAtSec, p.permalinkUrl, p.pinnedCommentFingerprint, p.pinnedCommentEventId)
             },
         )
         return FacebookBridgeBackupCrypto.encrypt(payload, passphrase)
@@ -1007,19 +1242,156 @@ class DesktopTPostEngine(
             nostrPubkeyHex = payload.account.pubkey,
             enabled = payload.bridge.enabled,
             includeSourceLink = payload.bridge.includeSourceLink,
+            skipVideos = payload.bridge.skipVideos,
+            bridgePinnedComments = payload.bridge.bridgePinnedComments,
             pollIntervalMinutes = payload.bridge.syncIntervalMinutes,
             timestampMode = BridgeTimestampMode.fromId(payload.bridge.timestampMode).id,
             createdAtSec = payload.bridge.createdAt,
             lastSyncSec = payload.bridge.lastSyncAt,
             lastStatus = "Restored from encrypted backup (${payload.bridgedPosts.size} posts preserved)",
             bridgedPosts = payload.bridgedPosts.map { p ->
-                DesktopBridgedPostRecord(p.postFingerprint, p.nostrEventId, p.fbCreatedAt, p.syncedAt, p.textPreview, p.mediaCount, p.permalinkUrl)
+                DesktopBridgedPostRecord(p.postFingerprint, p.nostrEventId, p.fbCreatedAt, p.syncedAt, p.textPreview, p.mediaCount, p.permalinkUrl, p.pinnedCommentFingerprint, p.pinnedCommentEventId)
             },
         )
         store.update { s ->
             s.copy(bridges = listOf(record) + s.bridges.filterNot { it.canonicalUrl == record.canonicalUrl })
         }
         return record
+    }
+
+    // ── Meme Machine (scheduled image posts) ──────────────────────────────────
+
+    fun getMemeMachineConfig(): MemeMachineConfig? = store.read().memeMachine
+
+    fun saveMemeMachineConfig(config: MemeMachineConfig): DesktopAppStateData = store.update { s ->
+        s.copy(memeMachine = config)
+    }
+
+    fun addMemeImages(paths: List<String>): MemeMachineConfig {
+        val state = store.read()
+        val current = state.memeMachine ?: MemeMachineConfig()
+        val cleaned = paths.map { it.trim() }.filter { it.isNotEmpty() }
+        val next = current.copy(
+            queue = current.queue + cleaned,
+            // New images in the queue re-arm the machine when it was exhausted
+            exhaustedNotifiedFor = null,
+        )
+        store.update { s -> s.copy(memeMachine = next) }
+        return next
+    }
+
+    fun removeMemeImageAt(index: Int): MemeMachineConfig {
+        val state = store.read()
+        val current = state.memeMachine ?: return MemeMachineConfig()
+        val next = current.copy(queue = current.queue.filterIndexed { i, _ -> i != index })
+        store.update { s -> s.copy(memeMachine = next) }
+        return next
+    }
+
+    fun clearMemeQueue(): MemeMachineConfig {
+        val state = store.read()
+        val current = state.memeMachine ?: return MemeMachineConfig()
+        val next = current.copy(queue = emptyList(), exhaustedNotifiedFor = null)
+        store.update { s -> s.copy(memeMachine = next) }
+        return next
+    }
+
+    fun clearMemeNotification(): DesktopAppStateData = store.update { s ->
+        s.copy(memeNotification = null, memeNotificationAtSec = null)
+    }
+
+    /**
+     * Posts the next due meme slot (if any) — one image per check. The machine
+     * never crashes or silently loops: a full queue produces a notification and
+     * a permanent stop until the user adds images again.
+     */
+    suspend fun runMemeMachineDue(nowSec: Long = System.currentTimeMillis() / 1000L): MemeMachineConfig {
+        val state = store.read()
+        val config = state.memeMachine ?: return MemeMachineConfig()
+        if (!config.enabled) return config
+        val zone = java.time.ZoneId.systemDefault()
+
+        val exhaustionKey = MemeMachine.exhaustionNotificationKey(config)
+        if (exhaustionKey != null) {
+            store.update { s ->
+                s.copy(
+                    memeMachine = config.copy(exhaustedNotifiedFor = exhaustionKey),
+                    memeNotification = "Meme Machine queue is empty — stopped after ${config.postedCount} post${if (config.postedCount == 1) "" else "s"}. Add images to resume.",
+                    memeNotificationAtSec = nowSec,
+                )
+            }
+            return store.read().memeMachine ?: config
+        }
+
+        val dueSlot = MemeMachine.nextDueSlot(config, nowSec * 1000L, zone) ?: return config
+        val imageRef = MemeMachine.nextImage(config) ?: return config
+        val signer = ensureActiveSigner()
+        val now = System.currentTimeMillis()
+
+        try {
+            val imageUrl = uploadMemeImage(imageRef, signer)
+            val content = MemeMachine.formatContent(config, imageUrl)
+            val hashtagTags = config.hashtags
+                .map { it.trim().removePrefix("#").lowercase() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            val bodyParts = mutableListOf<String>()
+            if (config.caption.isNotBlank()) bodyParts += config.caption.trim()
+            if (imageUrl.isNotBlank()) bodyParts += imageUrl
+            val fullContent = bodyParts.joinToString("\n\n").ifBlank { content }
+            val tags = mutableListOf<JsonArray>()
+            tags += JsonArray(
+                listOf(
+                    JsonPrimitive("imeta"),
+                    JsonPrimitive("url $imageUrl"),
+                    JsonPrimitive("m ${FileKinds.mimeFor(null, imageRef)}"),
+                ),
+            )
+            hashtagTags.forEach { tag ->
+                tags += JsonArray(listOf(JsonPrimitive("t"), JsonPrimitive(tag)))
+            }
+            val unsigned = UnsignedEvent(
+                pubkey = signer.pubkey,
+                createdAt = nowSec,
+                kind = EventKind.TEXT_NOTE,
+                tags = tags,
+                content = fullContent,
+            )
+            val signed = signer.signEvent(unsigned).getOrThrow()
+            val report = publishEvent(signed, store.read())
+            if (report.succeeded) {
+                val nextQueue = config.queue.drop(1)
+                val next = config.copy(
+                    queue = nextQueue,
+                    postedCount = config.postedCount + 1,
+                    lastPostedSlotKey = dueSlot.key,
+                    exhaustedNotifiedFor = if (nextQueue.isEmpty()) config.postedCount + 1 else config.exhaustedNotifiedFor,
+                )
+                store.update { s ->
+                    s.copy(
+                        memeMachine = next,
+                        memeNotification = if (nextQueue.isEmpty()) {
+                            "Meme Machine queue is empty — stopped after ${next.postedCount} post${if (next.postedCount == 1) "" else "s"}. Add images to resume."
+                        } else {
+                            s.memeNotification
+                        },
+                        memeNotificationAtSec = if (nextQueue.isEmpty()) nowSec else s.memeNotificationAtSec,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            TLog.w(e, "meme-machine: failed to post slot %s", dueSlot.key)
+        }
+        return store.read().memeMachine ?: config
+    }
+
+    /** Uploads a local image file to Blossom and returns the public URL, best effort. */
+    private suspend fun uploadMemeImage(imageRef: String, signer: DesktopLocalKeySigner): String {
+        if (imageRef.startsWith("http")) return imageRef
+        val file = File(imageRef)
+        if (!file.exists() || !file.isFile) throw IllegalArgumentException("Image not found: $imageRef")
+        val blob = uploadFileToBlossom(file)
+        return blob.url
     }
 
     // ── Outbox (queue & auto-send) ───────────────────────────────────────────
@@ -1351,20 +1723,36 @@ class DesktopTPostEngine(
             if (updated?.status == DesktopOutboxPost.STATUS_SENT) sentOutbox++
         }
 
+        runCatching { runMemeMachineDue(nowSec) }
+
         var syncedBridges = 0
         if (syncDueBridges) {
             val currentBridges = store.read().bridges.filter { b ->
-                b.enabled && (b.lastSyncSec == null || (nowSec - b.lastSyncSec) >= b.pollIntervalMinutes * 60L)
+                b.enabled && b.nextSyncSec != null && nowSec >= b.nextSyncSec!!
             }
             for (b in currentBridges) {
                 val res = runCatching { syncBridgeNow(b.id) }.getOrNull()
                 if (res != null && res.error == null) syncedBridges++
+                // After every due pass, place the bridge on its next grid slot.
+                store.update { s ->
+                    s.copy(
+                        bridges = s.bridges.map {
+                            if (it.id == b.id) {
+                                val interval = it.pollIntervalMinutes.coerceAtLeast(5)
+                                val offsetMs = slotOffsetMsFor(it, s.bridges)
+                                val triggerMs = BridgeSyncStagger.nextGridTimeMs(System.currentTimeMillis(), interval, offsetMs)
+                                it.copy(nextSyncSec = triggerMs / 1000L)
+                            } else it
+                        },
+                    )
+                }
             }
         }
         return DueWorkSummary(pubScheduled, failScheduled, triggeredDms, pubDms, syncedBridges, sentOutbox)
     }
 
     fun startBackgroundLoops(intervalMs: Long = 30_000L) {
+        runCatching { rebalanceBridgesNow() }
         scheduler.schedulePeriodic(
             jobId = "tpost-due-work-loop",
             initialDelayMs = 5_000L,
@@ -1466,6 +1854,99 @@ class DesktopTPostEngine(
         store.wipeAll()
     }
 
+    /**
+     * Resolves the pinned comment for a bridged post: the author's pinned comment
+     * as collected from the timeline payload first, then (when the payload lacks
+     * one) by fetching the post permalink. Mirrors the Android bridge manager's
+     * resolution logic.
+     */
+    private suspend fun resolvePinnedComment(
+        bridge: DesktopBridgeRecord,
+        post: FacebookPostData,
+        permalinkBudget: Int,
+        onPermalinkFetched: () -> Unit,
+    ): FacebookPinnedCommentData? {
+        post.pinnedComment?.takeIf { it.hasPublishableContent }?.let { return it }
+        if (permalinkBudget <= 0) return null
+        val permalink = post.permalinkUrl
+            ?.takeIf { FacebookHtmlParser.isPostPermalink(it, bridge.canonicalUrl) }
+            ?: return null
+        onPermalinkFetched()
+        return runCatching {
+            bridgeFetcher.fetchPinnedCommentForPost(
+                platform = bridge.platform,
+                permalinkUrl = permalink,
+                pageId = null,
+                pageName = bridge.displayName,
+                canonicalUrl = bridge.canonicalUrl,
+            )
+        }.onFailure {
+            TLog.w(it, "bridge: permalink comment fetch failed for %s", permalink)
+        }.getOrNull()
+    }
+
+    /**
+     * Uploads the comment's images/videos to Blossom and publishes the reply
+     * under [parentEventId]. Returns the reply event id and the media count.
+     */
+    private suspend fun publishPinnedCommentReply(
+        bridge: DesktopBridgeRecord,
+        parentEventId: String,
+        parentCreatedAtSec: Long,
+        parentPermalinkUrl: String?,
+        comment: FacebookPinnedCommentData,
+        signer: DesktopLocalKeySigner,
+        state: DesktopAppStateData,
+        stagingDir: File?,
+    ): Pair<String, Int> {
+        val uploadedMedia = mutableListOf<UploadedBridgeMedia>()
+        if (stagingDir != null) {
+            for (imgUrl in comment.imageUrls.take(4)) {
+                runCatching {
+                    val tmpFile = bridgeFetcher.downloadImageToFile(imgUrl, stagingDir)
+                    try {
+                        val blob = uploadFileToBlossom(tmpFile)
+                        uploadedMedia += UploadedBridgeMedia(blob.url, blob.sha256, blob.mime, blob.sizeBytes)
+                    } finally {
+                        tmpFile.delete()
+                    }
+                }.onFailure { TLog.w(it, "bridge: comment image upload failed") }
+            }
+            for (video in comment.videos) {
+                runCatching {
+                    uploadBridgeVideoToBlossom(
+                        video = video,
+                        stagingDir = stagingDir,
+                        httpClient = relayPublisher.buildClient(state.security.torRequired, state.security.customTorHost, state.security.customTorPort),
+                        proxyUrl = runCatching { activeProxyUrlForDownloader(state) }.getOrNull(),
+                    )
+                }.onSuccess { media -> uploadedMedia += media }
+                    .onFailure { TLog.w(it, "bridge: comment video upload failed") }
+            }
+        }
+
+        val unsigned = FacebookBridgeNoteBuilder.buildPinnedCommentReply(
+            pubkey = bridge.nostrPubkeyHex,
+            parentEventId = parentEventId,
+            parentCreatedAtSec = parentCreatedAtSec,
+            comment = comment,
+            uploadedMedia = uploadedMedia,
+            timestampMode = bridge.timestampModeEnum,
+            nowSec = System.currentTimeMillis() / 1000L,
+            platformId = bridge.platformId,
+            parentPermalinkUrl = parentPermalinkUrl,
+        )
+        if (unsigned.content.isBlank()) {
+            error("Pinned comment had no publishable content")
+        }
+        val signed = signer.signEvent(unsigned).getOrThrow()
+        val report = publishEvent(signed, state)
+        if (!report.succeeded) {
+            error("No Nostr relay accepted the pinned comment reply")
+        }
+        return signed.id to uploadedMedia.size
+    }
+
     private suspend fun publishEvent(event: Event, state: DesktopAppStateData): DesktopPublishReport {
         publishOverride?.let { return it(event, state.relays) }
         return relayPublisher.publish(
@@ -1483,6 +1964,8 @@ class DesktopTPostEngine(
 
     companion object {
         const val KIND_BLOSSOM_SERVERS = 10063
+        /** Cap on per-sync permalink fetches for pinned comments (each is an HTTP request). */
+        const val MAX_PERMALINK_FETCHES_PER_SYNC = 6
         private val HASHTAG_REGEX = Regex("""(?<![A-Za-z0-9_])#([A-Za-z0-9_]{1,64})""")
     }
 }

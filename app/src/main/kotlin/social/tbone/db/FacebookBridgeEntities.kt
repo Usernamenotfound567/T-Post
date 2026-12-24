@@ -57,6 +57,12 @@ data class FacebookBridgeEntity(
     /** Whether to also bridge pinned comments authored by the same Facebook account. */
     val bridgePinnedComments: Boolean = true,
     /**
+     * When true, posts that carry a video are never bridged — the source post is
+     * left unpublished so the bridge only carries text and photo posts.
+     */
+    @ColumnInfo(defaultValue = "0")
+    val skipVideos: Boolean = false,
+    /**
      * How bridged notes are timestamped — [social.tbone.bridge.BridgeTimestampMode.id]:
      * `"bridged"` (default) stamps the time the note was bridged, `"matched"`
      * stamps the original post time reported by the source platform.

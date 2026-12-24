@@ -426,13 +426,15 @@ fun TPostDesktopApp(
                                 }
                             },
                             onDeleteOutbox = { postId -> engine.deleteOutboxPost(postId); refresh("Deleted outbox post") },
-                            onAddBridge = { url, includeSource, intervalMin, tsMode ->
+                            onAddBridge = { url, includeSource, intervalMin, tsMode, skipVideos, bridgePinnedComments ->
                                 runCatching {
                                     engine.addBridge(
                                         rawUrl = url,
                                         includeSourceLink = includeSource,
                                         pollIntervalMinutes = intervalMin,
                                         timestampMode = tsMode,
+                                        skipVideos = skipVideos,
+                                        bridgePinnedComments = bridgePinnedComments,
                                     )
                                 }.onSuccess { b -> refresh("Added ${b.platform.displayName} bridge: ${b.handle}") }
                                     .onFailure { err -> refresh("Bridge error: ${err.message}") }
@@ -447,6 +449,8 @@ fun TPostDesktopApp(
                                 }
                             },
                             onToggleBridge = { id, enabled -> engine.toggleBridge(id, enabled); refresh(if (enabled) "Bridge enabled" else "Bridge paused") },
+                            onToggleBridgeSkipVideos = { id, skip -> engine.setBridgeSkipVideos(id, skip); refresh(if (skip) "Video posts will be skipped" else "Video posts will be bridged") },
+                            onToggleBridgePinnedComments = { id, enabled -> engine.setBridgePinnedComments(id, enabled); refresh(if (enabled) "Pinned comments will be bridged" else "Pinned comments will not be bridged") },
                             onToggleBridgeTimestampMode = { id, mode ->
                                 engine.setBridgeTimestampMode(id, mode)
                                 refresh("Bridge timestamp mode: ${mode.shortLabel}")
@@ -491,6 +495,14 @@ fun TPostDesktopApp(
                             onDeleteNote = { id -> engine.deleteScheduledNote(id); refresh("Deleted note") },
                             onArmDms = { enabled, hours, hidden -> engine.armDeadManSwitch(enabled, hours, hidden); refresh(if (enabled) "Dead Man's Switch armed (${hours}h)" else "Dead Man's Switch disarmed") },
                             onCheckInDms = { engine.checkInDeadManSwitch(); refresh("Dead Man's Switch timer reset") },
+                            onMemeMachineSave = { config -> engine.saveMemeMachineConfig(config); refresh("Meme Machine saved") },
+                            onMemeMachineAddImages = { files ->
+                                engine.addMemeImages(files.map { it.absolutePath })
+                                refresh("Meme Machine: ${files.size} image(s) added")
+                            },
+                            onMemeMachineRemoveImage = { idx -> engine.removeMemeImageAt(idx); refresh("Meme Machine: image removed") },
+                            onMemeMachineClearQueue = { engine.clearMemeQueue(); refresh("Meme Machine: queue cleared") },
+                            onMemeMachineClearNotification = { engine.clearMemeNotification(); refresh() },
                         )
 
                         2 -> SettingsTab(
@@ -935,10 +947,12 @@ private fun ToolsTab(
     onQueueOutbox: (String, String, List<String>) -> Unit,
     onSendOutboxNow: (String) -> Unit,
     onDeleteOutbox: (String) -> Unit,
-    onAddBridge: (String, Boolean, Int, BridgeTimestampMode) -> Unit,
+    onAddBridge: (String, Boolean, Int, BridgeTimestampMode, Boolean, Boolean) -> Unit,
     onSyncBridge: (String) -> Unit,
     onToggleBridge: (String, Boolean) -> Unit,
     onToggleBridgeTimestampMode: (String, BridgeTimestampMode) -> Unit,
+    onToggleBridgeSkipVideos: (String, Boolean) -> Unit,
+    onToggleBridgePinnedComments: (String, Boolean) -> Unit,
     onRemoveBridge: (String) -> Unit,
     onExportBridge: (String, String, File) -> Unit,
     onImportBridge: (File, String) -> Unit,
@@ -948,6 +962,11 @@ private fun ToolsTab(
     onDeleteNote: (String) -> Unit,
     onArmDms: (Boolean, Int, Boolean) -> Unit,
     onCheckInDms: () -> Unit,
+    onMemeMachineSave: (social.tbone.meme.MemeMachineConfig) -> Unit,
+    onMemeMachineAddImages: (List<java.io.File>) -> Unit,
+    onMemeMachineRemoveImage: (Int) -> Unit,
+    onMemeMachineClearQueue: () -> Unit,
+    onMemeMachineClearNotification: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val pendingOutbox = state.outboxPosts.count { it.status != DesktopOutboxPost.STATUS_SENT }
@@ -957,6 +976,7 @@ private fun ToolsTab(
             "OUTBOX ($pendingOutbox)",
             "SCHEDULED NOTES (${state.scheduledNotes.count { !it.isDms && it.status == DesktopScheduledNoteRecord.STATUS_PENDING }})",
             if (state.deadManSwitch.hidden) "DEAD MAN'S SWITCH" else "DEAD MAN'S SWITCH (${if (state.deadManSwitch.enabled) "ARMED" else "OFF"})",
+            "MEME MACHINE",
         ).forEachIndexed { idx, label ->
             if (subTab == idx) Button(onClick = { onSelectSubTab(idx) }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text(label, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
             else OutlinedButton(onClick = { onSelectSubTab(idx) }) { Text(label, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
@@ -970,18 +990,28 @@ private fun ToolsTab(
             var includeSource by remember { mutableStateOf(false) }
             var pollMin by remember { mutableStateOf("60") }
             var tsMode by remember { mutableStateOf(BridgeTimestampMode.BRIDGED_TIME) }
+            var skipVideos by remember { mutableStateOf(false) }
+            var bridgePinnedComments by remember { mutableStateOf(true) }
             var backupPass by remember { mutableStateOf("") }
 
             SectionTitle("ADD SOCIAL BRIDGE (FACEBOOK · BLUESKY · SUBSTACK · MYSPACE · TELEGRAM · HARBOR)")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(value = bridgeUrl, onValueChange = { bridgeUrl = it }, modifier = Modifier.weight(2f), singleLine = true, placeholder = { Text("https://bsky.app/profile/handle · https://t.me/channel · newsletter.substack.com · harbor.host|<64-hex>", fontSize = 12.sp) })
                 OutlinedTextField(value = pollMin, onValueChange = { pollMin = it }, modifier = Modifier.width(96.dp), singleLine = true, label = { Text("Min") })
-                Button(onClick = { onAddBridge(bridgeUrl, includeSource, pollMin.toIntOrNull() ?: 60, tsMode); bridgeUrl = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Add", fontFamily = FontFamily.Monospace) }
+                Button(onClick = { onAddBridge(bridgeUrl, includeSource, pollMin.toIntOrNull() ?: 60, tsMode, skipVideos, bridgePinnedComments); bridgeUrl = "" }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Add", fontFamily = FontFamily.Monospace) }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = includeSource, onCheckedChange = { includeSource = it })
                     Text("Append source link", color = TextDim, fontSize = 12.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = skipVideos, onCheckedChange = { skipVideos = it })
+                    Text("Skip posts with videos", color = TextDim, fontSize = 12.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = bridgePinnedComments, onCheckedChange = { bridgePinnedComments = it })
+                    Text("Bridge pinned comments", color = TextDim, fontSize = 12.sp)
                 }
                 OutlinedButton(
                     onClick = {
@@ -1015,6 +1045,8 @@ private fun ToolsTab(
                         Button(onClick = { onSyncBridge(b.id) }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Sync Now", fontSize = 11.sp) }
                         OutlinedButton(onClick = { onToggleBridge(b.id, !b.enabled) }) { Text(if (b.enabled) "Pause" else "Resume", fontSize = 11.sp) }
                         OutlinedButton(onClick = { onToggleBridgeTimestampMode(b.id, nextMode) }) { Text("Time: ${b.timestampModeEnum.shortLabel}", fontSize = 11.sp) }
+                        OutlinedButton(onClick = { onToggleBridgeSkipVideos(b.id, !b.skipVideos) }) { Text(if (b.skipVideos) "Skip videos: ON" else "Skip videos: OFF", fontSize = 11.sp) }
+                        OutlinedButton(onClick = { onToggleBridgePinnedComments(b.id, !b.bridgePinnedComments) }) { Text(if (b.bridgePinnedComments) "Pinned comments: ON" else "Pinned comments: OFF", fontSize = 11.sp) }
                         OutlinedButton(onClick = { scope.launch { val s = FacebookBridgeBackupCrypto.suggestedFileName(b.displayName, b.platform); val f = withContext(Dispatchers.IO) { pickLocalFile("Export .tpost-bridge Backup", saveMode = true, defaultName = s) }; if (f != null) onExportBridge(b.id, backupPass, f) } }) { Text("Export Backup", fontSize = 11.sp) }
                         OutlinedButton(onClick = { onRemoveBridge(b.id) }) { Text("Delete", fontSize = 11.sp, color = DangerCoral) }
                     }
@@ -1102,6 +1134,158 @@ private fun ToolsTab(
             Spacer(Modifier.height(14.dp))
             NoteComposerSection(true, state.scheduledNotes.filter { it.isDms }, onComposeNote, onPublishNoteNow, onCancelNote, onDeleteNote)
         }
+        4 -> {
+            MemeMachineSection(
+                state = state,
+                onSave = onMemeMachineSave,
+                onAddImages = onMemeMachineAddImages,
+                onRemoveImage = onMemeMachineRemoveImage,
+                onClearQueue = onMemeMachineClearQueue,
+                onClearNotification = onMemeMachineClearNotification,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MemeMachineSection(
+    state: DesktopAppStateData,
+    onSave: (social.tbone.meme.MemeMachineConfig) -> Unit,
+    onAddImages: (List<java.io.File>) -> Unit,
+    onRemoveImage: (Int) -> Unit,
+    onClearQueue: () -> Unit,
+    onClearNotification: () -> Unit,
+) {
+    val cfg = state.memeMachine ?: social.tbone.meme.MemeMachineConfig()
+    var enabled by remember(cfg.enabled) { mutableStateOf(cfg.enabled) }
+    var caption by remember(cfg.caption) { mutableStateOf(cfg.caption) }
+    var hashtagsText by remember(cfg.hashtags) { mutableStateOf(cfg.hashtags.joinToString(", ")) }
+    var countText by remember(cfg.countPerDay) { mutableStateOf(cfg.countPerDay.toString()) }
+    var startText by remember(cfg.windowStartMinute) { mutableStateOf(formatHM(cfg.windowStartMinute)) }
+    var endText by remember(cfg.windowEndMinute) { mutableStateOf(formatHM(cfg.windowEndMinute)) }
+    var daysMask by remember(cfg.daysMask) { mutableStateOf(cfg.daysMask) }
+
+    SectionTitle("MEME MACHINE — POST PICTURES ON A SCHEDULE")
+
+    if (state.memeNotification != null) {
+        SectionCard {
+            Text("⚠ ${state.memeNotification}", fontFamily = FontFamily.Monospace, color = WarnAmber, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onClearNotification) { Text("Dismiss", fontSize = 11.sp) }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+
+    SectionCard {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = enabled, onCheckedChange = { enabled = it })
+            Text("Enabled", color = TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            Text("·", color = TextMute, fontSize = 12.sp)
+            Text("Posted: ${cfg.postedCount}", color = TextDim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            Text("·", color = TextMute, fontSize = 12.sp)
+            Text("Queue: ${cfg.queue.size}", color = TextDim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(10.dp))
+        Text("Posting days", color = TextDim, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        Spacer(Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat").forEachIndexed { dayIdx, label ->
+                val selected = (daysMask shr dayIdx) and 1 == 1
+                OutlinedButton(onClick = {
+                    daysMask = if (selected) daysMask and (1 shl dayIdx).inv() else daysMask or (1 shl dayIdx)
+                }) {
+                    Text(label, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = if (selected) AccentBony else TextDim)
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = startText,
+                onValueChange = { startText = it },
+                modifier = Modifier.width(110.dp),
+                singleLine = true,
+                label = { Text("Window start") },
+            )
+            OutlinedTextField(
+                value = endText,
+                onValueChange = { endText = it },
+                modifier = Modifier.width(110.dp),
+                singleLine = true,
+                label = { Text("Window end") },
+            )
+            OutlinedTextField(
+                value = countText,
+                onValueChange = { countText = it.filter(Char::isDigit).take(3) },
+                modifier = Modifier.width(90.dp),
+                singleLine = true,
+                label = { Text("Posts / day") },
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = {
+                val picked = pickLocalFiles("Add Images to Meme Machine Queue")
+                if (picked.isNotEmpty()) onAddImages(picked)
+            }) { Text("Add images…", fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
+            OutlinedButton(onClick = onClearQueue, enabled = cfg.queue.isNotEmpty()) { Text("Clear queue", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = DangerCoral) }
+            Button(onClick = {
+                val start = parseHM(startText) ?: 420
+                val end = parseHM(endText) ?: 1140
+                val count = countText.toIntOrNull()?.coerceIn(1, 20) ?: 4
+                onSave(
+                    cfg.copy(
+                        enabled = enabled,
+                        caption = caption.trim(),
+                        hashtags = hashtagsText.split(",", " ").map { it.trim().removePrefix("#") }.filter { it.isNotEmpty() }.distinct(),
+                        daysMask = daysMask,
+                        windowStartMinute = start,
+                        windowEndMinute = end,
+                        countPerDay = count,
+                    )
+                )
+            }, colors = ButtonDefaults.buttonColors(containerColor = AccentBony, contentColor = BgDark)) { Text("Save", fontFamily = FontFamily.Monospace) }
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(value = caption, onValueChange = { caption = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Caption (optional)") })
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(value = hashtagsText, onValueChange = { hashtagsText = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Hashtags (comma separated)") })
+        Spacer(Modifier.height(8.dp))
+        Text("Download queue (${cfg.queue.size})", color = TextDim, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        cfg.queue.forEachIndexed { idx, ref ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${idx + 1}. $ref", color = TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                OutlinedButton(onClick = { onRemoveImage(idx) }) { Text("Remove", fontSize = 10.sp, color = DangerCoral) }
+            }
+            Spacer(Modifier.height(4.dp))
+        }
+        if (cfg.queue.isEmpty()) {
+            Text("Queue is empty — the machine will stop posting and notify you.", color = TextMute, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        }
+    }
+}
+
+private fun formatHM(minutes: Int): String = "%02d:%02d".format(minutes / 60, minutes % 60)
+
+private fun parseHM(text: String): Int? {
+    val parts = text.split(":")
+    if (parts.size != 2) return null
+    val h = parts[0].toIntOrNull() ?: return null
+    val m = parts[1].toIntOrNull() ?: return null
+    if (h !in 0..23 || m !in 0..59) return null
+    return h * 60 + m
+}
+
+private fun pickLocalFiles(title: String): List<java.io.File> {
+    val chooser = javax.swing.JFileChooser().apply {
+        this.dialogTitle = title
+        isMultiSelectionEnabled = true
+    }
+    return if (chooser.showOpenDialog(null) == javax.swing.JFileChooser.APPROVE_OPTION && chooser.selectedFiles != null) {
+        chooser.selectedFiles.toList()
+    } else {
+        emptyList()
     }
 }
 

@@ -374,6 +374,7 @@ fun FacebookBridgeScreen(
                         },
                         onTogglePinnedComments = { viewModel.setBridgePinnedComments(bridge.id, it) },
                         onToggleSourceLink = { viewModel.setIncludeSourceLink(bridge.id, it) },
+                        onToggleSkipVideos = { viewModel.setBridgeSkipVideos(bridge.id, it) },
                         onToggleTimestampMode = { mode -> viewModel.setTimestampMode(bridge.id, mode) },
                         onExport = {
                             viewModel.clearBackupDialogError()
@@ -393,7 +394,7 @@ fun FacebookBridgeScreen(
             creationStepLabel = state.creationStep?.label,
             error = state.error,
             onDismiss = { if (!state.creating) showAddDialog = false },
-            onCreate = { platform, input, intervalMinutes, backfill, includeLink, bridgePinned, stampMode ->
+            onCreate = { platform, input, intervalMinutes, backfill, includeLink, bridgePinned, stampMode, skipVideos ->
                 viewModel.createBridge(
                     platform = platform,
                     rawProfileInput = input,
@@ -402,6 +403,7 @@ fun FacebookBridgeScreen(
                     includeSourceLink = includeLink,
                     bridgePinnedComments = bridgePinned,
                     timestampMode = stampMode,
+                    skipVideos = skipVideos,
                     onCreated = { showAddDialog = false },
                 )
             },
@@ -564,6 +566,7 @@ private fun BridgeCard(
     onToggleHistory: () -> Unit,
     onTogglePinnedComments: (Boolean) -> Unit,
     onToggleSourceLink: (Boolean) -> Unit,
+    onToggleSkipVideos: (Boolean) -> Unit,
     onToggleTimestampMode: (BridgeTimestampMode) -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
@@ -820,6 +823,10 @@ private fun BridgeCard(
                 label = if (bridge.includeSourceLink) "LINK: ON" else "LINK: OFF",
                 onClick = { onToggleSourceLink(!bridge.includeSourceLink) },
             )
+            ActionPill(
+                label = if (bridge.skipVideos) "SKIP VIDEOS: ON" else "SKIP VIDEOS: OFF",
+                onClick = { onToggleSkipVideos(!bridge.skipVideos) },
+            )
             // Timestamp mode: "TIME: BRIDGED" stamps notes with the bridge time
             // (default); tapping flips to "TIME: MATCHED", which stamps the
             // original post time reported by the source platform.
@@ -955,7 +962,7 @@ private fun AddBridgeDialog(
     creationStepLabel: String?,
     error: String?,
     onDismiss: () -> Unit,
-    onCreate: (BridgePlatform, String, Int, BridgeInitialBackfill, Boolean, Boolean, BridgeTimestampMode) -> Unit,
+    onCreate: (BridgePlatform, String, Int, BridgeInitialBackfill, Boolean, Boolean, BridgeTimestampMode, Boolean) -> Unit,
 ) {
     var selectedPlatform by remember { mutableStateOf(BridgePlatform.FACEBOOK) }
     var profileInput by remember { mutableStateOf("") }
@@ -967,6 +974,7 @@ private fun AddBridgeDialog(
     var backfill by remember { mutableStateOf(BridgeInitialBackfill.FUTURE_ONLY) }
     var includeSourceLink by remember { mutableStateOf(false) }
     var bridgePinnedComments by remember { mutableStateOf(true) }
+    var skipVideos by remember { mutableStateOf(false) }
 
     val resolvedInterval = if (useCustomInterval) {
         customMinutesText.toIntOrNull()?.coerceAtLeast(FacebookBridgeAlarmScheduler.MIN_INTERVAL_MINUTES)
@@ -1175,6 +1183,23 @@ private fun AddBridgeDialog(
                     )
                 }
 
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !creating) { skipVideos = !skipVideos },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = skipVideos,
+                        enabled = !creating,
+                        onCheckedChange = { skipVideos = it },
+                    )
+                    Text(
+                        text = "Skip posts with videos",
+                        style = BonyType.meta.copy(color = BonyColors.Text),
+                    )
+                }
+
                 if (creating) {
                     Row(
                         modifier = Modifier
@@ -1218,7 +1243,7 @@ private fun AddBridgeDialog(
                 onClick = {
                     onCreate(
                         selectedPlatform, submittedInput, resolvedInterval, backfill,
-                        includeSourceLink, bridgePinnedComments, timestampMode,
+                        includeSourceLink, bridgePinnedComments, timestampMode, skipVideos,
                     )
                 },
             ) {

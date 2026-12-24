@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.HourglassBottom
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.Icon
@@ -45,6 +46,7 @@ fun ToolsScreen(
     onOpenScheduledNotes: () -> Unit,
     onOpenOutbox: () -> Unit = {},
     onOpenDeadManSwitch: () -> Unit,
+    onOpenMemeMachine: () -> Unit = {},
     viewModel: ToolsViewModel = hiltViewModel(),
 ) {
     val summary by viewModel.summary.collectAsStateWithLifecycle()
@@ -65,6 +67,12 @@ fun ToolsScreen(
         else -> "${summary.pendingScheduledNotes} notes queued · alarms armed"
     }
 
+    val memeSubtitle = when {
+        !summary.memeMachineEnabled -> "schedule image posts on a daily window"
+        summary.memeMachineQueueSize > 0 -> "${summary.memeMachineQueueSize} queued · ${summary.memeMachinePostedCount} posted"
+        else -> "queue empty · ${summary.memeMachinePostedCount} posted so far"
+    }
+
     val dmsSubtitle = when {
         summary.dmsEnabled -> "armed · ${summary.dmsPendingNotes} note${if (summary.dmsPendingNotes == 1) "" else "s"} queued"
         summary.dmsPendingNotes > 0 -> "${summary.dmsPendingNotes} queued · disarmed"
@@ -74,6 +82,7 @@ fun ToolsScreen(
     // Never leak Dead Man's Switch active count when stealth-hidden.
     val visibleActiveCount = summary.activeBridges +
         (if (summary.pendingScheduledNotes > 0) 1 else 0) +
+        (if (summary.memeMachineEnabled && summary.memeMachineQueueSize > 0) 1 else 0) +
         (if (!summary.dmsHidden && summary.dmsEnabled) 1 else 0)
 
     Column(
@@ -133,6 +142,22 @@ fun ToolsScreen(
             subtitle = scheduledSubtitle,
             hasBadge = summary.pendingScheduledNotes > 0,
             onClick = onOpenScheduledNotes,
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .height(1.dp)
+                .background(BonyColors.Rule),
+        )
+
+        ToolRow(
+            icon = Icons.Outlined.Image,
+            title = "meme machine",
+            subtitle = memeSubtitle,
+            hasBadge = summary.memeMachineEnabled && summary.memeMachineQueueSize > 0,
+            onClick = onOpenMemeMachine,
         )
 
         Box(

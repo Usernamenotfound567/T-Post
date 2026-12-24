@@ -83,6 +83,7 @@ class FacebookBridgeViewModel @Inject constructor(
         includeSourceLink: Boolean,
         bridgePinnedComments: Boolean,
         timestampMode: BridgeTimestampMode = BridgeTimestampMode.BRIDGED_TIME,
+        skipVideos: Boolean = false,
         onCreated: () -> Unit,
     ) {
         if (localState.value.creating) return
@@ -104,6 +105,7 @@ class FacebookBridgeViewModel @Inject constructor(
                     includeSourceLink = includeSourceLink,
                     bridgePinnedComments = bridgePinnedComments,
                     timestampMode = timestampMode,
+                    skipVideos = skipVideos,
                     onStep = { step ->
                         localState.update { it.copy(creationStep = step) }
                     },
@@ -241,6 +243,21 @@ class FacebookBridgeViewModel @Inject constructor(
                         "Pinned author comments will be bridged"
                     } else {
                         "Pinned author comments paused"
+                    },
+                )
+            }
+        }
+    }
+
+    fun setBridgeSkipVideos(bridgeId: Long, skip: Boolean) {
+        viewModelScope.launch {
+            manager.setBridgeSkipVideos(bridgeId, skip)
+            localState.update {
+                it.copy(
+                    message = if (skip) {
+                        "Posts with videos will not be bridged"
+                    } else {
+                        "Video posts will be bridged"
                     },
                 )
             }
