@@ -54,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +75,7 @@ import social.tbone.media.MediaFormat
 import social.tbone.media.MediaLayout
 import social.tbone.media.MediaSort
 import social.tbone.media.UploadKind
+import social.tbone.media.VideoUploadQuality
 import social.tbone.ui.theme.BonyColors
 import social.tbone.ui.theme.BonyType
 import social.tbone.media.FileCategory
@@ -109,6 +111,9 @@ fun MediaGalleryScreen(
     var showAddLinkDialog by remember { mutableStateOf(false) }
     var showDownloadLinkedSheet by remember { mutableStateOf(false) }
     var pendingKind by remember { mutableStateOf<UploadKind?>(null) }
+    // Video quality for the next video picked (High/Mid/Low, bundled FFmpeg
+    // two-pass 720p transcode) — same tiers the desktop app offers.
+    var uploadVideoQuality by rememberSaveable { mutableStateOf(VideoUploadQuality.MID) }
     var deleteTarget by remember { mutableStateOf<BlossomBlobEntity?>(null) }
     var imagePreview by remember { mutableStateOf<String?>(null) }
     var videoPreview by remember { mutableStateOf<String?>(null) }
@@ -154,7 +159,7 @@ fun MediaGalleryScreen(
         val kind = pendingKind
         pendingKind = null
         showUploadPanel = false
-        if (!uris.isNullOrEmpty() && kind != null) viewModel.upload(uris, kind)
+        if (!uris.isNullOrEmpty() && kind != null) viewModel.upload(uris, kind, uploadVideoQuality)
     }
 
     LaunchedEffect(state.message) {
@@ -295,6 +300,8 @@ fun MediaGalleryScreen(
                 pendingKind = kind
                 picker.launch(kind.pickerMimes)
             },
+            videoQuality = uploadVideoQuality,
+            onSelectVideoQuality = { uploadVideoQuality = it },
             onDownloadLinkedMedia = {
                 showUploadPanel = false
                 showDownloadLinkedSheet = true
