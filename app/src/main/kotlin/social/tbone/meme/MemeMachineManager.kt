@@ -92,10 +92,11 @@ class MemeMachineManager @Inject constructor(
             val displayName = displayNameOf(uri).ifBlank { "image-${System.currentTimeMillis()}" }
             val dest = File(queueDir, "meme_${System.currentTimeMillis()}_${displayName.substringAfterLast('/')}")
             val copied = runCatching {
-                context.contentResolver.openInputStream(uri)?.use { input ->
+                val copiedOk = context.contentResolver.openInputStream(uri)?.use { input ->
                     dest.outputStream().use { out -> input.copyTo(out) }
-                } ?: return false
-                true
+                    true
+                } ?: false
+                copiedOk
             }.getOrDefault(false)
             if (copied && dest.exists() && dest.length() > 0) {
                 newPaths += dest.absolutePath
