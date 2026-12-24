@@ -30,3 +30,4 @@ desktopApp/build/
 alpineApp/build/
 packaging/flatpak/stage/
 **/build/
+scripts/zapstore-publish/go.sum

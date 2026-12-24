@@ -27,11 +27,80 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	gonostr "github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip19"
 	"github.com/zapstore/zsp/v2"
 )
+
+// The NIP-46 bunker handshake inside zsp has its own internal ~30s timeout
+// (internal/nostr.bunkerTimeout) that is not configurable through the public
+// API, and reports a plain context.DeadlineExceeded when the remote signer
+// doesn't answer in time — see "create signer timed out" in CI logs. Nothing
+// about that failure is permanent: a fresh zsp.Publish call gets a fresh 30s
+// window, since the context this program hands it has no deadline of its own
+// (only SIGINT/SIGTERM cancellation). A few retries absorb one slow relay
+// round trip instead of failing the whole release.
+const (
+	publishMaxAttempts = 3
+	publishRetryDelay  = 15 * time.Second
+)
+
+// shouldRetryPublish reports whether a failed zsp.Publish call is worth
+// retrying. A context.DeadlineExceeded means some internal step (most often
+// the bunker signer handshake) ran out of its own time budget, which a fresh
+// call simply restarts; zsp also marks some of its own errors (rate limits,
+// temporary relay/upload failures) retryable directly via the zsp.Error
+// interface. Anything else — bad config, a rejected proof, an invalid APK —
+// is not: retrying would just fail the same way again.
+func shouldRetryPublish(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var zerr zsp.Error
+	if errors.As(err, &zerr) {
+		return zerr.Retryable()
+	}
+	return false
+}
+
+// publishWithRetry calls publish up to attempts times, retrying only the
+// failures shouldRetryPublish accepts, waiting delay between attempts (or
+// stopping early if ctx is cancelled). The same apk candidate is reused
+// across attempts: zsp.Publish only tears it down after a *successful*
+// publish (internal/release.APK.finishPublish), so a failed attempt leaves it
+// usable for the next one. publish is a parameter (rather than calling
+// zsp.Publish directly) so the retry policy can be tested without a live
+// bunker/relay connection.
+func publishWithRetry(
+	ctx context.Context,
+	cfg zsp.PublishConfig,
+	apk *zsp.APK,
+	options zsp.PublishOptions,
+	attempts int,
+	delay time.Duration,
+	publish func(context.Context, zsp.PublishConfig, *zsp.APK, zsp.PublishOptions) (*zsp.PublishResult, error),
+) (*zsp.PublishResult, error) {
+	var result *zsp.PublishResult
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		result, err = publish(ctx, cfg, apk, options)
+		if err == nil || attempt == attempts || !shouldRetryPublish(err) {
+			return result, err
+		}
+		fmt.Fprintf(os.Stderr, "warning: publish attempt %d/%d failed (%v); retrying in %s\n", attempt, attempts, err, delay)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return result, err
+		}
+	}
+	return result, err
+}
 
 type pemProofSigner struct {
 	privateKey     crypto.PrivateKey
@@ -365,12 +434,12 @@ func main() {
 		}
 	}
 
-	result, err := zsp.Publish(ctx, cfg.Publish, apk, zsp.PublishOptions{
+	result, err := publishWithRetry(ctx, cfg.Publish, apk, zsp.PublishOptions{
 		OverwriteRelease:  *overwriteRelease,
 		OverwriteAppEvent: *overwriteAppEvent,
 		OnProgress:        onProgress,
 		ProofSigner:       proofSigner,
-	})
+	}, publishMaxAttempts, publishRetryDelay, zsp.Publish)
 	if err != nil {
 		if errors.Is(err, zsp.ErrAlreadyPublished) {
 			fmt.Fprintf(os.Stderr, "Release v%s (versionCode %d) is already published on Zapstore.\n", apk.VersionName, apk.VersionCode)

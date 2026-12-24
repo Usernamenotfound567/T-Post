@@ -16,6 +16,13 @@ name: Publish to Zapstore
 # The keystore must be the one whose certificate is 7b6945b7…7474f7, i.e. the key
 # that signed 0.8.4. The C1 proof is only valid when the certificate of the APK and
 # the certificate extracted here are the same, and the workflow refuses otherwise.
+#
+# scripts/zapstore-publish retries the publish step itself when it fails with
+# "create signer timed out" or another error zsp marks retryable (e.g. a rate
+# limit): zsp's NIP-46 bunker handshake has its own internal ~30s timeout that
+# a single slow relay round trip can trip, and a fresh attempt gets a fresh
+# window. A failure that reaches this workflow's own annotation has already
+# exhausted those retries, so it is not that — see the step's own output.
 
 on:
   workflow_run:
