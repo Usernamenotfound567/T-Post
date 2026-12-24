@@ -36,6 +36,7 @@ import social.tbone.media.MediaSorter
 import social.tbone.media.MediaThumbnailRepository
 import social.tbone.media.SharedLinkBus
 import social.tbone.media.UploadKind
+import social.tbone.media.VideoUploadQuality
 import social.tbone.media.blossom.BlossomServerUrl
 import social.tbone.media.blossom.BlossomUploader
 import social.tbone.media.blossom.UploadProgressTracker
@@ -268,7 +269,7 @@ class MediaGalleryViewModel @Inject constructor(
      * Uploads [uris] one at a time. Failures do not abort the batch: each file is
      * independent, and the summary says exactly how many made it where.
      */
-    fun upload(uris: List<Uri>, kind: UploadKind) {
+    fun upload(uris: List<Uri>, kind: UploadKind, videoQuality: VideoUploadQuality? = null) {
         if (uris.isEmpty()) return
         if (_uiState.value.uploadingKind != null) {
             _uiState.update { it.copy(message = "an upload is already running", messageIsError = true) }
@@ -305,6 +306,7 @@ class MediaGalleryViewModel @Inject constructor(
                         kind = kind,
                         server = server,
                         folderId = _uiState.value.currentFolderId,
+                        videoQuality = if (kind == UploadKind.VIDEO) videoQuality else null,
                         onProgress = { sent, total ->
                             tracker.update(sent, total)
                             val elapsedSeconds = (System.nanoTime() - startedAtNanos) / 1_000_000_000.0

@@ -172,6 +172,7 @@ class BlossomLibrary @Inject constructor(
         kind: UploadKind,
         server: String?,
         folderId: Long? = null,
+        videoQuality: VideoUploadQuality? = null,
         onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
     ): BlossomBlobEntity = withContext(Dispatchers.IO) {
         val signer = signerFactory.forActiveAccount()
@@ -192,6 +193,7 @@ class BlossomLibrary @Inject constructor(
                     context,
                     uri,
                     compress = appSettings.blossomCompress.value,
+                    quality = videoQuality,
                 )?.also { staged = it.file; ownedStage = true }
 
                 UploadKind.AUDIO -> MediaProcessor.prepareAudioMedia(

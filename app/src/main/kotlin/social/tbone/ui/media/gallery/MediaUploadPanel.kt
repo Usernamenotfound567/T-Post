@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import social.tbone.media.MediaFormat
 import social.tbone.media.UploadKind
+import social.tbone.media.VideoUploadQuality
 import social.tbone.ui.theme.BonyColors
 import social.tbone.ui.theme.BonyType
 import social.tbone.ui.theme.appBorder
@@ -54,6 +55,8 @@ fun MediaUploadPanel(
     autoServerLabel: String = "random",
     onSelectServer: (String?) -> Unit,
     onPickKind: (UploadKind) -> Unit,
+    videoQuality: VideoUploadQuality = VideoUploadQuality.MID,
+    onSelectVideoQuality: (VideoUploadQuality) -> Unit,
     onDownloadLinkedMedia: () -> Unit,
     onAddBlossomLink: () -> Unit,
     onCreateFolder: (() -> Unit)? = null,
@@ -131,6 +134,36 @@ fun MediaUploadPanel(
                 )
                 Spacer(Modifier.height(6.dp))
             }
+
+            // Video quality pickers (apply to the next video picked):
+            // 720p two-pass transcode via the bundled yt-dlp FFmpeg library,
+            // same High/Mid/Low tiers as the desktop app.
+            Text("video quality", style = BonyType.caption.copy(color = BonyColors.TextMute))
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                VideoUploadQuality.entries.forEach { quality ->
+                    Box(
+                        modifier = Modifier
+                            .appBorder(
+                                1.dp,
+                                if (videoQuality == quality) BonyColors.Accent else BonyColors.Rule,
+                            )
+                            .background(
+                                if (videoQuality == quality) BonyColors.AccentBg else BonyColors.SurfaceAlt,
+                            )
+                            .clickable(enabled = !uploading) { onSelectVideoQuality(quality) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = quality.label,
+                            style = BonyType.tag.copy(
+                                color = if (videoQuality == quality) BonyColors.Accent else BonyColors.TextDim,
+                            ),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
 
             // Download video/audio from 1,750+ sites (yt-dlp + FFmpeg) and upload straight to Blossom.
             Row(
